@@ -39,7 +39,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive # the vendored whisper.cpp is a submodule
-      - uses: dtolnay/rust-toolchain@stable
+      # sherpa-rs-sys 0.6.8 copies DLLs directly into release/deps. Keep the
+      # Cargo layout it expects until the dependency supports the new layout.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1
       - uses: actions/setup-node@v4
         with:
           node-version: 20
