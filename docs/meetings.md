@@ -32,11 +32,16 @@ Windows 默认目录为 `%APPDATA%\com.wisp.desktop\meetings\<会议 ID>\`。每
 
 ## OpenRouter
 
-在「设置 → AI 模型」找到 OpenRouter，输入密钥，再切到实时或文件页的云模型列表。密钥只在当前 Wisp 进程中保留。选择云模型会上传所选音频，可能产生费用。详情见 [OpenRouter 的 STT 接口说明](https://openrouter.ai/docs/guides/overview/multimodal/stt)。
+在「设置 → AI 模型 → OpenRouter」粘贴密钥，首次连接成功后自动加载账号目录。点「测试连接」可刷新目录，显示本次请求耗时。更换密钥时点「测试并更换密钥」，新密钥验证通过后才替换旧密钥。密钥只在当前 Wisp 进程中保留。
+
+- **语音转写 STT** 显示音频输入、转写输出的模型。内置模型可直接从实时或文件页选用，其他模型在目录里点「添加」后可选。新增模型默认按普通分段转写处理，说话人分离请使用本地模型。
+- **实时助手** 显示支持文字输入、纯文字输出的模型。点「添加」后，模型才会进入助手菜单。也可从「设置 → 助手模型」搜索并选用，再填写显示名称并保存。
+
+两个页签可按名称、服务商或 ID 分别搜索。目录来自 OpenRouter 的 [账号模型接口](https://openrouter.ai/openapi.json)，已排除仅支持批处理的 `:batch` 变体。测试只读取目录，不调用推理，也不会上传会议数据。连接成功不保证某个模型有可用路由或额度。使用云转写会上传所选音频，可能产生费用。详情见 [OpenRouter 的 STT 接口说明](https://openrouter.ai/docs/guides/overview/multimodal/stt)。
 
 - **实时会议**按本地语音活动检测结果逐段提交。每次停顿或按停止后才提交一段，草稿不上传。请启用本地说话人模型来跟踪跨语段的身份。长句或网络慢时会比本地草稿晚。
 - **文件转写**中 Scribe v2、MAI Transcribe 2.5、Nemotron 3.5 Transcribe 和 Fish Transcribe 1 Pro 使用整段上传，按响应解析说话人信息。此路径受 25 MB 的 multipart 限制，16 kHz 单声道 PCM16 约 13 分钟。较长录音可用 Qwen 分窗转写配本地分人，或全程本地。该限制不等于实时会议的时长上限。
-- 可手动添加 STT 模型 ID。预置条目来自[公开 STT 目录](https://openrouter.ai/api/v1/audio/transcriptions/models)，账号权限、路由与费用以实际请求为准。
+- 可手动添加 STT 模型 ID。预置条目来自[公开 STT 目录](https://openrouter.ai/api/v1/audio/transcriptions/models)，手动添加的 ID 不会自动验证。
 
 ## 实时助手和文件笔记
 

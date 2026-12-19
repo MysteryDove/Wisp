@@ -1567,6 +1567,28 @@ fn set_cloud_key(state: State<'_, AppState>, provider: String, key: String) -> R
     Ok(())
 }
 
+/// A trial key is not installed until the UI accepts its result. Refreshes use
+/// the session key, which never needs to be sent back to the webview.
+#[tauri::command]
+async fn openrouter_models(
+    state: State<'_, AppState>,
+    key: Option<String>,
+) -> Result<wisp_engine_cloud::RouterCatalog, &'static str> {
+    let key = match key {
+        Some(key) => key,
+        None => state
+            .cloud_keys
+            .lock()
+            .map_err(|_| "service")?
+            .get("openrouter")
+            .cloned()
+            .ok_or("auth")?,
+    };
+    tauri::async_runtime::spawn_blocking(move || wisp_engine_cloud::discover_openrouter(&key))
+        .await
+        .map_err(|_| "service")?
+}
+
 /// Whether an API key is saved for `provider`. Never returns the key itself.
 #[tauri::command]
 fn cloud_key_set(state: State<'_, AppState>, provider: String) -> Result<bool, String> {
@@ -5211,6 +5233,7 @@ pub fn run() {
             list_diarization_models,
             list_denoise_models,
             list_cloud_providers,
+            openrouter_models,
             set_cloud_key,
             cloud_key_set,
             add_cloud_custom_model,

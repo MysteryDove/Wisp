@@ -361,6 +361,29 @@ export const en = {
 
   // AI assist / notes panel (AiNotes.svelte). "✦ Models" / "AI" / "API" / provider names stay
   // English; the template PROMPTS (LLM instructions) are not here — only their menu labels are.
+  router: {
+    test: "Test connection",
+    replace: "Test and replace",
+    testing: "Connecting…",
+    connected: "Connected",
+    auto: "A complete key connects automatically on first use. Kept only until you quit.",
+    note: "Testing refreshes your account’s model list without sending audio or calling a model.",
+    auth: "Key invalid, expired or access denied.",
+    rate: "Rate limited. Try again later.",
+    network: "Cannot reach OpenRouter. Check your network or proxy.",
+    format: "Unexpected catalog format.",
+    service: "Could not load the directory. Try again.",
+    stale: "Showing the previous results.",
+    stt: "Speech to text",
+    assist: "Live Assist",
+    searchStt: "Search STT by name, provider or ID",
+    searchAssist: "Search Live Assist by name, provider or ID",
+    empty: "No matching models",
+    more: "Show more",
+    pick: "Select",
+    added: "Added",
+  },
+
   assistModels: {
     title: "Assistant models",
     intro: "Add the models available in Live Assist and file notes. They share the keys configured under AI models.",

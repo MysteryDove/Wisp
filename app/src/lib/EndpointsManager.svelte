@@ -3,9 +3,12 @@
   // ones (OpenAI, Groq, …) have a fixed URL/protocol and only need a key; custom OpenAI-compatible
   // ones (your gateway, a local Ollama, OpenAI) you define end to end (URL + model + key). Both kinds
   // live in one list here, and both back File/Live transcription and the AI assist/notes.
+  import RouterBrowser from "./RouterBrowser.svelte";
+  import { validId } from "./assistModels";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import {
     cloudState,
+    router,
     addCloudEndpoint,
     addCloudCustomModel,
     removeCloudCustomModel,
@@ -18,13 +21,15 @@
   // Content-only: the host (the Settings dialog) owns the modal chrome; this just renders the
   // AI-models & endpoints manager body.
 
-  const builtins = $derived(cloudState.providers.filter((p) => !p.custom));
+  const builtins = $derived(cloudState.providers.filter((p) => !p.custom)
+    .sort((a, b) => Number(b.id === "openrouter") - Number(a.id === "openrouter")));
   const customs = $derived(cloudState.providers.filter((p) => p.custom));
 
   // OpenRouter model IDs share the built-in credentials and STT adapter.
   let routerModel = $state("");
   let routerError = $state("");
-  const validRouterModel = $derived(/^[a-z0-9._-]+\/[a-z0-9._:-]+$/i.test(routerModel.trim()));
+  const validRouterModel = $derived(validId("openrouter", routerModel.trim()) &&
+    !router.catalog?.assist.some(m => m.id === routerModel.trim()));
 
   async function updateRouterModel(removeId?: string) {
     if (busy || (!removeId && !validRouterModel)) return;
@@ -268,58 +273,11 @@
       <ul class="ep-list">
         {#each builtins as p (p.id)}
           <li class="ep-row" class:router={p.id === "openrouter"}>
-            <div class="ep-info">
-              <span class="ep-name">{p.name}</span>
-              {#if keyEditId !== p.id}
-                <span class="ep-meta">
-                  {#if p.keySet}<span class="ep-keyed">{p.keyHint}</span>{:else}<span class="ep-nokey"
-                      >{i18n.t.endpoints.noKeyYet}</span
-                    >{/if}
-                </span>
-              {/if}
-            </div>
-
-            {#if keyEditId === p.id}
-              <div class="ep-keyedit">
-                <div class="ep-keyfield">
-                  <!-- svelte-ignore a11y_autofocus -->
-                  <input
-                    class="ep-in"
-                    type={reveal ? "text" : "password"}
-                    autocomplete="off"
-                    autocapitalize="off"
-                    spellcheck="false"
-                    autofocus
-                    placeholder={i18n.t.endpoints.keyPlaceholder}
-                    bind:value={keyDraft}
-                    onkeydown={(e) => {
-                      if (e.key === "Enter") saveKey(p.id);
-                      if (e.key === "Escape") cancelKey();
-                    }}
-                  />
-                  <button class="ep-reveal" type="button" onclick={() => (reveal = !reveal)}>
-                    {reveal ? i18n.t.endpoints.hide : i18n.t.endpoints.show}
-                  </button>
-                </div>
-                <button class="ep-mini accent" onclick={() => saveKey(p.id)} disabled={!keyDraft.trim()}>{i18n.t.common.save}</button>
-                <button class="ep-mini" onclick={cancelKey}>{i18n.t.common.cancel}</button>
-              </div>
-            {:else}
-              <div class="ep-row-actions">
-                {#if p.keySet}
-                  <button class="ep-mini" onclick={() => startKey(p.id)}>{i18n.t.common.edit}</button>
-                  <button class="ep-mini danger" onclick={() => setCloudKey(p.id, "")}>{i18n.t.common.remove}</button>
-                {:else}
-                  <button class="ep-mini" onclick={() => getKey(p.keysUrl)}>{i18n.t.endpoints.getKey}</button>
-                  <button class="ep-mini accent" onclick={() => startKey(p.id)}>{i18n.t.endpoints.addKey}</button>
-                {/if}
-              </div>
-            {/if}
             {#if p.id === "openrouter"}
+              <RouterBrowser provider={p} />
               <div class="ep-router-note">
-                {i18n.t.library.routerSession}
                 <details>
-                  <summary class="ep-adv-sum">{i18n.t.picker.addCustom}</summary>
+                  <summary class="ep-adv-sum">STT · {i18n.t.picker.addCustom}</summary>
                   {#each p.models.filter((m) => m.custom) as m (m.id)}
                     <div class="ep-keyedit">
                       <span class="ep-meta">{m.id}</span>
@@ -337,6 +295,54 @@
                   {#if routerError}<div class="ep-error">{routerError}</div>{/if}
                 </details>
               </div>
+            {:else}
+              <div class="ep-info">
+                <span class="ep-name">{p.name}</span>
+                {#if keyEditId !== p.id}
+                  <span class="ep-meta">
+                    {#if p.keySet}<span class="ep-keyed">{p.keyHint}</span>{:else}<span class="ep-nokey"
+                        >{i18n.t.endpoints.noKeyYet}</span
+                      >{/if}
+                  </span>
+                {/if}
+              </div>
+
+              {#if keyEditId === p.id}
+                <div class="ep-keyedit">
+                  <div class="ep-keyfield">
+                    <!-- svelte-ignore a11y_autofocus -->
+                    <input
+                      class="ep-in"
+                      type={reveal ? "text" : "password"}
+                      autocomplete="off"
+                      autocapitalize="off"
+                      spellcheck="false"
+                      autofocus
+                      placeholder={i18n.t.endpoints.keyPlaceholder}
+                      bind:value={keyDraft}
+                      onkeydown={(e) => {
+                        if (e.key === "Enter") saveKey(p.id);
+                        if (e.key === "Escape") cancelKey();
+                      }}
+                    />
+                    <button class="ep-reveal" type="button" onclick={() => (reveal = !reveal)}>
+                      {reveal ? i18n.t.endpoints.hide : i18n.t.endpoints.show}
+                    </button>
+                  </div>
+                  <button class="ep-mini accent" onclick={() => saveKey(p.id)} disabled={!keyDraft.trim()}>{i18n.t.common.save}</button>
+                  <button class="ep-mini" onclick={cancelKey}>{i18n.t.common.cancel}</button>
+                </div>
+              {:else}
+                <div class="ep-row-actions">
+                  {#if p.keySet}
+                    <button class="ep-mini" onclick={() => startKey(p.id)}>{i18n.t.common.edit}</button>
+                    <button class="ep-mini danger" onclick={() => setCloudKey(p.id, "")}>{i18n.t.common.remove}</button>
+                  {:else}
+                    <button class="ep-mini" onclick={() => getKey(p.keysUrl)}>{i18n.t.endpoints.getKey}</button>
+                    <button class="ep-mini accent" onclick={() => startKey(p.id)}>{i18n.t.endpoints.addKey}</button>
+                  {/if}
+                </div>
+              {/if}
             {/if}
           </li>
         {/each}

@@ -28,6 +28,8 @@ use wisp_core::transcript::{AudioSourceKind, SpeakerId, TranscriptSegment};
 const OPENAI_DIARIZE_MODEL: &str = "gpt-4o-transcribe-diarize";
 
 mod openrouter;
+mod router_catalog;
+pub use router_catalog::{discover_openrouter, RouterCatalog};
 mod streaming;
 pub use streaming::{
     assist_realtime_param_specs, build_assist_engine, build_realtime_engine, streaming_param_specs,

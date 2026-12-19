@@ -45,7 +45,7 @@ export const ASSIST_CATALOG: Record<string, AssistModel[]> = {
 
 export function validId(provider: string, id: string): boolean {
   if (!id || id.length > 200 || /\s|[\p{Cc}]/u.test(id) || /^(sk-|gsk_|https?:)/i.test(id)) return false;
-  return provider !== "openrouter" || /^[a-z0-9._-]+\/[a-z0-9._:-]+$/i.test(id);
+  return provider !== "openrouter" || /^~?[a-z0-9._-]+\/[a-z0-9._:-]+$/i.test(id);
 }
 
 export function parseModels(raw: string | null): Profile[] {

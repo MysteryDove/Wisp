@@ -1,6 +1,7 @@
 <script lang="ts">
+  import RouterBrowser from "./RouterBrowser.svelte";
   import { ASSIST_CATALOG, modelKind, validId, type Profile } from "./assistModels";
-  import { cloudState, openEndpointsModal, saveProfiles, setCloudKey } from "./cloud.svelte";
+  import { cloudState, router, openEndpointsModal, saveProfiles, setCloudKey } from "./cloud.svelte";
   import { i18n } from "./i18n.svelte";
 
   const t = $derived(i18n.t.assistModels);
@@ -14,14 +15,16 @@
   let error = $state("");
   let busy = $state(false);
   let form: HTMLFormElement;
+  let modelInput: HTMLInputElement;
   const provider = $derived(providers.find(p => p.id === providerId));
   const presets = $derived(provider?.custom
     ? provider.models.map(m => ({ id: m.id, label: m.name }))
-    : ASSIST_CATALOG[providerId] ?? []);
+    : providerId === "openrouter" && router.catalog ? [] : ASSIST_CATALOG[providerId] ?? []);
   const id = $derived(model.trim());
   const duplicate = $derived(cloudState.profiles.some((m, i) =>
     i !== editing && m.provider === providerId && m.id === id));
-  const stt = $derived(!provider?.custom && provider?.models.some(m => m.id === id));
+  const stt = $derived(!provider?.custom && (provider?.models.some(m => m.id === id) ||
+    (providerId === "openrouter" && router.catalog?.stt.some(m => m.id === id))));
   const invalid = $derived(id && !validId(providerId, id));
   const realtime = $derived(modelKind(providerId, id) === "realtime");
   const problem = $derived(duplicate ? t.duplicate : stt ? t.speechOnly : invalid ? t.invalid : "");
@@ -62,7 +65,7 @@
     event.preventDefault();
     if (busy || !provider || !id || problem || (!provider.keySet && !provider.assistKeyOptional && !key.trim())) return;
     busy = true;
-    const name = label.trim() || presets.find(m => m.id === id)?.label || id;
+    const name = label.trim() || (provider.id === "openrouter" && router.catalog?.assist.find(m => m.id === id)?.name) || presets.find(m => m.id === id)?.label || id;
     const entry = { provider: provider.id, id, label: name };
     const next = [...cloudState.profiles];
     if (editing >= 0) next[editing] = entry;
@@ -85,18 +88,19 @@
           {#each providers as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
         </select>
       </label>
-      {#if provider && !provider.keySet && !provider.assistKeyOptional}
+      {#if provider?.id === "openrouter"}
+        <RouterBrowser {provider} pick={(row) => { model = row.id; modelInput.focus(); }} />
+      {:else if provider && !provider.keySet && !provider.assistKeyOptional}
         <label>API key
           <input type="password" autocomplete="off" spellcheck="false" bind:value={key}
-            placeholder={provider.id === "openrouter" ? t.session : i18n.t.endpoints.keyPlaceholder} />
+            placeholder={i18n.t.endpoints.keyPlaceholder} />
         </label>
       {:else if provider?.keySet}
         <div class="key">{i18n.t.endpoints.keySet} · {provider.keyHint}
-          {#if provider.id === "openrouter"} · {t.session}{/if}
         </div>
       {/if}
       <label>{t.model}
-        <input list="assist-presets" autocomplete="off" spellcheck="false" required maxlength="200"
+        <input bind:this={modelInput} list="assist-presets" autocomplete="off" spellcheck="false" required maxlength="200"
           placeholder={providerId === "openrouter" ? ASSIST_CATALOG.openrouter[0].id : t.enterId} bind:value={model} />
       </label>
       <datalist id="assist-presets">

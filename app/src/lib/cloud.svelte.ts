@@ -2,6 +2,7 @@
 // provider's key status, and the single global "API keys" modal. Live, File, the cloud picker, and
 // the key manager all read and mutate this, so saving a key in one place updates every other.
 
+import type { RouterCatalog } from "./routerModels";
 import { MODELS_KEY, parseModels, type Profile } from "./assistModels";
 import { invoke } from "@tauri-apps/api/core";
 
@@ -63,6 +64,11 @@ export const cloudState = $state<{ providers: CloudProvider[]; endpointsOpen: bo
   endpointsOpen: false,
 });
 
+// Shared across both Settings tabs, scoped to the current app session.
+export const router = $state<{ catalog: RouterCatalog | null; latency: number; saving: boolean }>({
+  catalog: null, latency: 0, saving: false,
+});
+
 /** Reload the provider catalog and key-status flags from the backend. */
 export async function refreshCloud(): Promise<void> {
   cloudState.providers = await invoke<CloudProvider[]>("list_cloud_providers");
@@ -71,6 +77,7 @@ export async function refreshCloud(): Promise<void> {
 /** Save (non-empty `key`) or clear (empty `key`) a provider's API key on this device, then refresh. */
 export async function setCloudKey(providerId: string, key: string): Promise<void> {
   await invoke("set_cloud_key", { provider: providerId, key: key.trim() });
+  if (providerId === "openrouter") router.catalog = null;
   await refreshCloud();
 }
 
