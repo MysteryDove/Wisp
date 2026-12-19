@@ -38,6 +38,14 @@ Windows 默认目录为 `%APPDATA%\com.wisp.desktop\meetings\<会议 ID>\`。每
 - **文件转写**中 Scribe v2、MAI Transcribe 2.5、Nemotron 3.5 Transcribe 和 Fish Transcribe 1 Pro 使用整段上传，按响应解析说话人信息。此路径受 25 MB 的 multipart 限制，16 kHz 单声道 PCM16 约 13 分钟。较长录音可用 Qwen 分窗转写配本地分人，或全程本地。该限制不等于实时会议的时长上限。
 - 可手动添加 STT 模型 ID。预置条目来自[公开 STT 目录](https://openrouter.ai/api/v1/audio/transcriptions/models)，账号权限、路由与费用以实际请求为准。
 
+## 实时助手和文件笔记
+
+1. 进入「设置 → 助手模型」，选择服务商、点选推荐项或输入模型 ID，可填写「快速提示」「会后总结」等显示名称。添加多个模型时，服务商密钥只需填一次。OpenRouter 与转写共用本次运行的密钥，退出后模型列表保留，再次使用前需重新输入密钥。
+2. 用本地模型时，先在「设置 → AI 模型」添加兼容 OpenAI 的自定义端点，例如 `http://127.0.0.1:11434/v1`，再到「助手模型」添加对应的聊天模型。仅本机回环地址可免密钥。
+3. 会中打开 Assist，选择已配置的模型和提示词模板，按「开始」。切换模型前先停止助手，录音和字幕可以继续。实时助手和文件笔记各自记住上一次选择。推荐项仅供填写，模型可用性以实际调用为准。
+
+Chat 在开始时处理已有定稿，此后每 12 秒检查一次转写更新。它将文字和提示词发给所选端点，较早的内容会滚动压缩成摘要。OpenAI Realtime 仅在会议中可选，启动后会向 OpenAI 发送未静音的音频和定稿。关闭助手面板会停止后续自动请求，已提交的请求仍可能完成。需要保留助手回复时请复制，自动生成的 Markdown 只包含会议记录。
+
 ## Windows 与 NVIDIA
 
 - 主语言稳定时先试 whisper.cpp + Vulkan，模型选 Whisper Large v3 Turbo Q8，解码选快速。显存紧张可试 Q5。当前 Windows 发布流程已启用 Vulkan。本地开发需在 app 目录运行 `npm ci`，再运行 `npm run tauri dev -- --features whisper-vulkan`，并准备好 Rust、MSVC、WebView2、CMake、Ninja 和 Vulkan SDK。

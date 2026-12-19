@@ -788,11 +788,15 @@ impl AudioSource for MixSource {
 /// When `want` is false (no real-time assist armed for this session) the source is returned untouched —
 /// no tee, no pump thread — so an ordinary live session's audio path is byte-for-byte the original.
 fn tap_for_assist(
+    app: &AppHandle,
+    kind: AudioSourceKind,
     source: Box<dyn AudioSource>,
     want: bool,
     branches: &mut Vec<FrameReceiver>,
     tees: &mut Vec<Tee>,
 ) -> Box<dyn AudioSource> {
+    // Apply mute before splitting audio, including the branch sent to Realtime.
+    let source = wrap_muted(app, source, kind);
     if !want {
         return source;
     }
@@ -849,9 +853,6 @@ fn spawn_session(
     dedup: Option<Arc<Mutex<CrossStreamEchoFilter>>>,
     settings: &LiveSettings,
 ) -> WispResult<Session> {
-    // Gate the stream on its live mute flag, so the Live bar can mute "You"/"Them" mid-session.
-    let source = wrap_muted(app, source, kind);
-
     // The per-session denoiser and the event sink (cross-stream echo dedup on finals) are the same
     // regardless of engine kind, so build them once up front.
     let denoiser = settings
@@ -1028,7 +1029,7 @@ fn spawn_shared_local_session(
         .into_iter()
         .map(|(source, kind)| LiveStream {
             segmenter: build_segmenter(app, kind),
-            source: wrap_muted(app, source, kind),
+            source,
             denoiser: settings
                 .denoiser
                 .as_deref()
@@ -1386,6 +1387,7 @@ struct CloudProviderDto {
     id: String,
     name: String,
     key_set: bool,
+    assist_key_optional: bool,
     /// A masked form of the saved key (e.g. `sk-…a1b2`) for display, or `None` when no key is saved.
     /// The full key never leaves the backend; only this masked hint does.
     key_hint: Option<String>,
@@ -1499,6 +1501,7 @@ fn provider_to_dto(
     .to_owned();
     CloudProviderDto {
         key_set: key_hint.is_some(),
+        assist_key_optional: custom && loopback_endpoint(&p.base_url),
         key_hint,
         keys_url: p.keys_url,
         custom,
@@ -2112,6 +2115,14 @@ fn run_llm_task_blocking(
     run_assist(&provider, model, &key, &system, transcript, &assist)
 }
 
+/// A user-configured local model server such as Ollama may have no auth.
+fn loopback_endpoint(base: &str) -> bool {
+    tauri::Url::parse(base).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    })
+}
+
 /// Resolves the cloud `provider` (catalog or custom endpoint), its on-device key, and its assist tuning
 /// — the common preamble for every assist call. A catalog provider uses default tuning; a custom
 /// endpoint carries its own (temperature, context size, system prompt, …).
@@ -2127,20 +2138,20 @@ fn resolve_assist_target(
     let provider = resolve_cloud_provider(provider_id, &endpoints)
         .ok_or_else(|| format!("unknown provider {provider_id}"))?;
 
+    let endpoint = endpoints.iter().find(|e| e.id == provider_id);
+    let local = endpoint.is_some_and(|ep| loopback_endpoint(&ep.base_url));
+    let assist = endpoint.map(|e| e.assist.clone()).unwrap_or_default();
+    drop(endpoints);
     let key = state
         .cloud_keys
         .lock()
-        .map_err(|_| "state lock poisoned".to_owned())?
+        .map_err(|_| "state lock poisoned")?
         .get(provider_id)
-        .filter(|k| !k.trim().is_empty())
         .cloned()
-        .ok_or_else(|| format!("no API key saved for {provider_id}"))?;
-
-    let assist = endpoints
-        .iter()
-        .find(|e| e.id == provider_id)
-        .map(|e| e.assist.clone())
         .unwrap_or_default();
+    if key.trim().is_empty() && !local {
+        return Err(format!("no API key saved for {provider_id}"));
+    }
 
     Ok((provider, key, assist))
 }
@@ -3513,6 +3524,8 @@ fn start_capture(app: AppHandle, options: LiveOptions) -> Result<Option<String>,
                 echo_canceller(),
             ));
             let aec_mic = tap_for_assist(
+                &app,
+                AudioSourceKind::Microphone,
                 aec_mic,
                 options.assist,
                 &mut assist_branches,
@@ -3522,6 +3535,8 @@ fn start_capture(app: AppHandle, options: LiveOptions) -> Result<Option<String>,
             let meeting: Box<dyn AudioSource> =
                 Box::new(ChannelSource::new(meeting_rx, system_info));
             let meeting = tap_for_assist(
+                &app,
+                AudioSourceKind::System,
                 meeting,
                 options.assist,
                 &mut assist_branches,
@@ -3580,7 +3595,14 @@ fn start_capture(app: AppHandle, options: LiveOptions) -> Result<Option<String>,
 
         // Mic only → no playback to echo; capture it directly.
         (Some(mic), None) => {
-            let mic = tap_for_assist(mic, options.assist, &mut assist_branches, &mut assist_tees);
+            let mic = tap_for_assist(
+                &app,
+                AudioSourceKind::Microphone,
+                mic,
+                options.assist,
+                &mut assist_branches,
+                &mut assist_tees,
+            );
             sessions.push(
                 spawn_session(
                     &app,
@@ -3597,6 +3619,8 @@ fn start_capture(app: AppHandle, options: LiveOptions) -> Result<Option<String>,
         // System only → clean digital capture, no echo path; transcribe it directly.
         (None, Some(system)) => {
             let system = tap_for_assist(
+                &app,
+                AudioSourceKind::System,
                 system,
                 options.assist,
                 &mut assist_branches,
@@ -5432,6 +5456,25 @@ mod tests {
             "unparsable file → no keys, no panic"
         );
         let _ = fs::remove_file(&garbage);
+    }
+
+    #[test]
+    fn optional_assist_key_is_scoped_to_local_servers() {
+        for url in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:1234/v1",
+            "http://[::1]/v1",
+        ] {
+            assert!(loopback_endpoint(url));
+        }
+        for url in [
+            "https://example.com/v1",
+            "http://localhost.example.com",
+            "http://localhost@example.com",
+            "not a URL",
+        ] {
+            assert!(!loopback_endpoint(url));
+        }
     }
 
     #[test]

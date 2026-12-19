@@ -2,6 +2,7 @@
 // provider's key status, and the single global "API keys" modal. Live, File, the cloud picker, and
 // the key manager all read and mutate this, so saving a key in one place updates every other.
 
+import { MODELS_KEY, parseModels, type Profile } from "./assistModels";
 import { invoke } from "@tauri-apps/api/core";
 
 export type CloudModel = {
@@ -38,6 +39,7 @@ export type CloudProvider = {
   id: string;
   name: string;
   keySet: boolean;
+  assistKeyOptional?: boolean;
   /** Masked form of the saved key (e.g. `sk-…a1b2`), or null when no key is saved. */
   keyHint: string | null;
   /** The provider's "API keys" console page, for the "Get a key" link. */
@@ -54,7 +56,9 @@ export type CloudProvider = {
 
 // A `$state` object (not a bare primitive) so the proxy is shared across every importer and stays
 // reactive — and so `cloudState.endpointsOpen` is bindable from the Modal.
-export const cloudState = $state<{ providers: CloudProvider[]; endpointsOpen: boolean }>({
+export const cloudState = $state<{ providers: CloudProvider[]; endpointsOpen: boolean; profiles: Profile[]; settingsTarget: "models" | "assist" | null }>({
+  profiles: parseModels(localStorage.getItem(MODELS_KEY)),
+  settingsTarget: null,
   providers: [],
   endpointsOpen: false,
 });
@@ -115,6 +119,7 @@ export async function updateCloudEndpoint(id: string, input: EndpointDraft): Pro
 /** Remove a custom endpoint (and its stored key), then refresh the catalog. */
 export async function removeCloudEndpoint(id: string): Promise<void> {
   await invoke("remove_cloud_endpoint", { id });
+  saveProfiles(cloudState.profiles.filter(m => m.provider !== id));
   await refreshCloud();
 }
 
@@ -137,12 +142,20 @@ export async function runAssistStream(provider: string, model: string, systemPro
   await invoke("run_assist_stream", { provider, model, systemPrompt, transcript, params });
 }
 
-/**
- * Open the one global "AI models & endpoints" manager from anywhere. It lists every model source —
- * built-in providers (set a key) and custom OpenAI-compatible endpoints (full config) — so keys and
- * endpoints are managed in a single generic place.
- */
+/** Keep only model identities and labels in the webview. Keys stay in the backend. */
+export function saveProfiles(profiles: Profile[]): void {
+  const next = parseModels(JSON.stringify(profiles));
+  localStorage.setItem(MODELS_KEY, JSON.stringify(next));
+  cloudState.profiles = next;
+}
+
+export function openAssistantSettings(): void {
+  cloudState.settingsTarget = "assist";
+  cloudState.endpointsOpen = true;
+}
+
 export function openEndpointsModal(): void {
+  cloudState.settingsTarget = "models";
   cloudState.endpointsOpen = true;
 }
 

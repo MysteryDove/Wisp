@@ -836,20 +836,26 @@ fn chat_endpoint(provider: &CloudProvider) -> String {
     }
 }
 
+fn chat_post(provider: &CloudProvider, api_key: &str) -> ureq::Request {
+    let request = ureq::post(&chat_endpoint(provider))
+        .set("Content-Type", "application/json")
+        .timeout(Duration::from_secs(300));
+    if api_key.is_empty() {
+        request
+    } else {
+        request.set(&provider.auth.header, &provider.auth.header_value(api_key))
+    }
+}
+
 pub fn chat_completion(
     provider: &CloudProvider,
     model: &str,
     api_key: &str,
     req: &ChatRequest,
 ) -> Result<String> {
-    let endpoint = chat_endpoint(provider);
     let body = build_chat_body(model, req, false);
 
-    let sent = ureq::post(&endpoint)
-        .set(&provider.auth.header, &provider.auth.header_value(api_key))
-        .set("Content-Type", "application/json")
-        .timeout(Duration::from_secs(300))
-        .send_string(&body);
+    let sent = chat_post(provider, api_key).send_string(&body);
 
     parse_chat_completion(&body_or_error(sent)?)
 }
@@ -864,14 +870,9 @@ pub fn chat_completion_stream(
     req: &ChatRequest,
     mut on_delta: impl FnMut(&str),
 ) -> Result<String> {
-    let endpoint = chat_endpoint(provider);
     let body = build_chat_body(model, req, true);
 
-    let sent = ureq::post(&endpoint)
-        .set(&provider.auth.header, &provider.auth.header_value(api_key))
-        .set("Content-Type", "application/json")
-        .timeout(Duration::from_secs(300))
-        .send_string(&body);
+    let sent = chat_post(provider, api_key).send_string(&body);
 
     // Reuse body_or_error's status/error formatting for the non-Ok arms; on Ok, stream the body.
     let reader = match sent {

@@ -9,9 +9,9 @@
   // assist has its own Stop (halt the rolling) and Clear (empty the feed), separate from the session.
   import {
     cloudState,
+    openAssistantSettings,
     runLlmTask,
     runAssistStream,
-    openEndpointsModal,
     assistParams,
     assistRealtimeParams,
     defaultParamValues,
@@ -21,103 +21,43 @@
     type ParamSpec,
     type ParamValue,
   } from "$lib/cloud.svelte";
+  import { choices } from "$lib/assistModels";
   import ParamsPanel from "$lib/ParamsPanel.svelte";
   import { i18n } from "$lib/i18n.svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
 
   // `transcript`: one line per turn. `live`: enable the rolling prompter + Stop control.
   // `sessionRunning`: the live session is active — when it stops, the assist rolling stops with it.
   let {
     transcript,
     live = false,
-    sessionRunning = true,
+    sessionRunning = false,
   }: { transcript: string; live?: boolean; sessionRunning?: boolean } = $props();
 
-  // The assist's OWN model catalog — separate from transcription. `chat` models run via the polling
-  // `/chat/completions` path (option A); `realtime` models would run via the official realtime
-  // WebSocket (option B, coming). A custom endpoint contributes its own (chat) model. The provider's
-  // base URL + key come from the cloud catalog; only these providers speak `/chat/completions`.
-  type AssistModel = { id: string; label: string; kind: "chat" | "realtime" };
-  const ASSIST_CATALOG: Record<string, AssistModel[]> = {
-    openai: [
-      // Chat lineup, each verified to exist on developers.openai.com/api/docs/models: gpt-5.5 is the
-      // flagship, gpt-5.4 / -mini / -nano the cost tiers, gpt-5.1 the coding/agentic reasoning model,
-      // and gpt-5 / gpt-5-mini the prior generation (still offered).
-      { id: "gpt-5.5", label: "GPT-5.5", kind: "chat" },
-      { id: "gpt-5.4", label: "GPT-5.4", kind: "chat" },
-      { id: "gpt-5.4-mini", label: "GPT-5.4 mini", kind: "chat" },
-      { id: "gpt-5.4-nano", label: "GPT-5.4 nano", kind: "chat" },
-      { id: "gpt-5.1", label: "GPT-5.1", kind: "chat" },
-      { id: "gpt-5", label: "GPT-5", kind: "chat" },
-      { id: "gpt-5-mini", label: "GPT-5 mini", kind: "chat" },
-      { id: "gpt-5-nano", label: "GPT-5 nano", kind: "chat" },
-      // GA realtime models (the `session: { type: realtime }` shape the assist WebSocket speaks).
-      { id: "gpt-realtime-mini", label: "GPT Realtime mini", kind: "realtime" },
-      { id: "gpt-realtime", label: "GPT Realtime", kind: "realtime" },
-    ],
-    groq: [
-      // Verified on console.groq.com/docs/models. Production: GPT-OSS + Llama; preview (eval-only,
-      // may be discontinued at short notice): Llama 4 Scout, Qwen3-32B.
-      { id: "openai/gpt-oss-120b", label: "GPT-OSS 120B", kind: "chat" },
-      { id: "openai/gpt-oss-20b", label: "GPT-OSS 20B", kind: "chat" },
-      { id: "llama-3.3-70b-versatile", label: "Llama 3.3 70B", kind: "chat" },
-      { id: "llama-3.1-8b-instant", label: "Llama 3.1 8B", kind: "chat" },
-      { id: "meta-llama/llama-4-scout-17b-16e-instruct", label: "Llama 4 Scout 17B", kind: "chat" },
-      { id: "qwen/qwen3-32b", label: "Qwen3 32B", kind: "chat" },
-    ],
-    qwen: [
-      { id: "qwen-max", label: "Qwen Max", kind: "chat" },
-      { id: "qwen-plus", label: "Qwen Plus", kind: "chat" },
-    ],
-    google: [
-      // Reached through Gemini's OpenAI-compatibility layer — the backend rewrites the chat endpoint
-      // to /v1beta/openai/chat/completions (same key). Chat only: Gemini Live speaks a different,
-      // non-OpenAI realtime protocol, so it isn't offered for the realtime assist.
-      { id: "gemini-3.5-flash", label: "Gemini 3.5 Flash", kind: "chat" },
-      { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash-Lite", kind: "chat" },
-      { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", kind: "chat" },
-      { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", kind: "chat" },
-    ],
-  };
-
-  const PROVIDER_KEY = "wisp.assistProvider";
-  const MODEL_KEY = "wisp.assistModel";
+  const PROVIDER_KEY = untrack(() => live) ? "wisp.assistProvider" : "wisp.fileAssistProvider";
+  const MODEL_KEY = untrack(() => live) ? "wisp.assistModel" : "wisp.fileAssistModel";
   let providerId = $state(localStorage.getItem(PROVIDER_KEY) ?? "");
   let modelId = $state(localStorage.getItem(MODEL_KEY) ?? "");
 
-  // Providers that can host the assist, each with its assist models (catalog chat/realtime, or a
-  // custom endpoint's own model).
-  const providerAssist = $derived(
-    cloudState.providers
-      .map((p) => ({
-        provider: p,
-        models:
-          ASSIST_CATALOG[p.id] ??
-          (p.custom
-            ? p.models.map((m) => ({ id: m.id, label: m.name, kind: "chat" as const }))
-            : []),
-      }))
-      .filter((g) => g.models.length > 0),
-  );
-  const provider = $derived(cloudState.providers.find((p) => p.id === providerId));
-  const assistModels = $derived(providerAssist.find((g) => g.provider.id === providerId)?.models ?? []);
-  const model = $derived(assistModels.find((m) => m.id === modelId));
+  const providerAssist = $derived(choices(cloudState.providers, cloudState.profiles, live && sessionRunning));
+  const provider = $derived(providerAssist.find((g) => g.provider.id === providerId)?.provider);
+  const model = $derived(providerAssist.find((g) => g.provider.id === providerId)?.models.find(m => m.id === modelId));
   const selectedKind = $derived(model?.kind ?? "chat");
 
-  // Default to a sensible pick (prefer a custom endpoint), keep the model valid, persist.
+  // Never route an active meeting to a fallback when the current profile disappears.
   $effect(() => {
-    if (!provider || !assistModels.length) {
-      const fb = providerAssist.find((g) => g.provider.custom) ?? providerAssist[0];
-      if (fb) {
-        providerId = fb.provider.id;
-        modelId = fb.models[0]?.id ?? "";
-      }
-      return;
-    }
     if (!model) {
-      modelId = assistModels[0]?.id ?? "";
+      if (connecting || liveOn || runningRealtime) {
+        stopAssist();
+      }
+      modelOpen = false;
+      const first = providerAssist[0];
+      if (first) {
+        providerId = first.provider.id;
+        modelId = first.models[0].id;
+      }
       return;
     }
     localStorage.setItem(PROVIDER_KEY, providerId);
@@ -297,10 +237,14 @@ in the meeting's language, no preamble.";
       assistParamValues = {};
       return;
     }
+    assistParamSpecs = [];
+    let current = true;
     (kind === "realtime" ? assistRealtimeParams() : assistParams()).then((specs) => {
+      if (!current) return;
       assistParamSpecs = specs;
       assistParamValues = { ...defaultParamValues(specs), ...loadParamValues(p, m, "assist") };
     });
+    return () => { current = false; };
   });
   // Persist edits for the active (provider, model).
   $effect(() => {
@@ -338,6 +282,7 @@ in the meeting's language, no preamble.";
   // True while a realtime (WebSocket) assist is the live one — so Stop closes the socket (not just
   // the chat rolling), and the rolling timer below stays off (realtime pushes via events instead).
   let runningRealtime = $state(false);
+  let lastSentLength = 0;
   const INTERVAL = 12_000; // ms between rolling refreshes
 
   // Rolling context = a summary-buffer memory (the SOTA pattern for unbounded conversations): the most
@@ -402,11 +347,6 @@ in the meeting's language. Output only the summary.";
   // when busy or unconfigured. On error, closes any half-streamed entry so it doesn't dangle.
   async function call(text: string) {
     if (!provider || !model || running) return;
-    if (!provider.keySet) {
-      error = `Add an API key for ${provider.name} first.`;
-      liveOn = false;
-      return;
-    }
     if (!text.trim() || !prompt.trim()) return;
     running = true;
     error = "";
@@ -453,16 +393,13 @@ in the meeting's language. Output only the summary.";
   // `running` busy flag for the whole pass so the timer can't re-enter it mid-flight.
   async function rollOnce() {
     if (!provider || !model || running || !prompt.trim()) return;
-    if (!provider.keySet) {
-      error = `Add an API key for ${provider.name} first.`;
-      liveOn = false;
-      return;
-    }
 
     running = true;
     error = "";
     try {
+      const token = startToken;
       const full = transcript;
+      lastSentLength = full.trim().length;
       // A new/cleared session shrinks the transcript → reset the memory so stale context can't leak in.
       if (full.length < summarizedChars) {
         runningSummary = "";
@@ -473,6 +410,7 @@ in the meeting's language. Output only the summary.";
       const cut = recent.length > RECENT_BUDGET ? lineAlignedCut(recent, recent.length - RECENT_BUDGET) : 0;
       if (cut > 0) {
         const folded = await summarize(runningSummary, recent.slice(0, cut));
+        if (token !== startToken) return;
         if (folded !== null) {
           runningSummary = folded;
           summarizedChars += cut;
@@ -499,7 +437,7 @@ in the meeting's language. Output only the summary.";
   // during a live session (option A), or runs a single pass over a finished transcript. While Start is
   // establishing the first response it shows "Connecting…"; only on success does it switch to Stop.
   async function start() {
-    if (connecting || running || !provider?.keySet || !model || !prompt.trim()) return;
+    if (connecting || running || !provider || !model || !prompt.trim()) return;
     error = "";
     // A real-time model opens the official WebSocket and listens to the live audio (option B); a chat
     // model rolls by polling the transcript (option A). One button, dispatched by the model's kind.
@@ -507,7 +445,7 @@ in the meeting's language. Output only the summary.";
       await startRealtime();
       return;
     }
-    if (!sessionRunning) {
+    if (!live || !sessionRunning) {
       await call(transcript); // static transcript → a single pass (the feed shows Working…)
       return;
     }
@@ -558,6 +496,8 @@ in the meeting's language. Output only the summary.";
   // The assist's own Stop: close the realtime socket if that's what's running, then drop the live
   // state (which also stops the chat rolling). Shared by the collapsed Stop button.
   function stopAssist() {
+    startToken++;
+    connecting = false;
     if (runningRealtime) void stopRealtime();
     liveOn = false;
   }
@@ -608,10 +548,7 @@ in the meeting's language. Output only the summary.";
   // the realtime worker (Stop stops the assist too), so just clear the live flags; no further chat
   // calls go out either. The panel stays open for an after-the-fact summary.
   $effect(() => {
-    if (!sessionRunning && (liveOn || runningRealtime)) {
-      liveOn = false;
-      runningRealtime = false;
-    }
+    if (live && !sessionRunning && (connecting || liveOn || runningRealtime)) stopAssist();
   });
 
   // While Live (live mode only) and the session is running, re-run on a timer whenever the transcript
@@ -620,13 +557,11 @@ in the meeting's language. Output only the summary.";
   // `transcript` is read inside the timer.
   $effect(() => {
     if (!live || !liveOn || !sessionRunning || selectedKind === "realtime") return;
-    let lastLen = -1;
     let stopped = false;
     const tick = () => {
       if (stopped || running) return;
       const t = transcript.trim();
-      if (!t || t.length === lastLen) return;
-      lastLen = t.length;
+      if (!t || t.length === lastSentLength) return;
       void rollOnce(); // summary-buffer memory over the grown transcript
     };
     const id = setInterval(tick, INTERVAL); // Start already did the first pass (the "connect")
@@ -679,6 +614,7 @@ in the meeting's language. Output only the summary.";
     }).then((off) => (offError = off));
 
     return () => {
+      stopAssist();
       offDelta?.();
       offText?.();
       offError?.();
@@ -691,14 +627,14 @@ in the meeting's language. Output only the summary.";
     <span class="empty-icon">✦</span>
     <p>
       {i18n.t.assist.emptyText}
-      <button class="link" onclick={openEndpointsModal}>{i18n.t.assist.manageInModels}</button>.
+      <button class="link" onclick={openAssistantSettings}>{i18n.t.assist.manageInModels}</button>
     </p>
   </div>
 {:else}
   <!-- Control bar: the model, plus the assist's own Stop (rolling) and Clear (feed). -->
   <div class="ctl">
     <div class="model">
-      <button class="model-trigger" class:open={modelOpen} onclick={toggleModelMenu}>
+      <button class="model-trigger" disabled={connecting || running || liveOn} class:open={modelOpen} onclick={toggleModelMenu}>
         <span class="model-name">{model ? `${provider?.name} · ${model.label}` : "Pick a model"}</span>
         <span class="caret"></span>
       </button>
@@ -716,7 +652,6 @@ in the meeting's language. Output only the summary.";
                   onclick={() => (mpProvider = g.provider.id)}
                 >
                   <span class="mp-cat-name">{g.provider.name}</span>
-                  {#if !g.provider.keySet}<span class="mp-cat-dot" title={i18n.t.assist.apiKeyNeeded}></span>{/if}
                 </button>
               {/each}
             </div>
@@ -735,8 +670,8 @@ in the meeting's language. Output only the summary.";
               {/each}
             </div>
           </div>
-          <button class="menu-manage" onclick={() => ((modelOpen = false), openEndpointsModal())}>
-            ✦ Manage models &amp; endpoints…
+          <button class="menu-manage" onclick={() => ((modelOpen = false), openAssistantSettings())}>
+            {i18n.t.assist.manageInModels}
           </button>
         </div>
       {/if}
@@ -756,9 +691,6 @@ in the meeting's language. Output only the summary.";
        instead, so its newest-at-bottom auto-scroll still works. -->
   <div class="body" class:scroll={!collapsed}>
     {#if !collapsed}
-    {#if provider && !provider.keySet}
-      <button class="keyrow" onclick={openEndpointsModal}>{i18n.t.assist.needsKey(provider.name)}</button>
-    {/if}
 
     <div class="phead">
       <span class="plabel">{i18n.t.assist.prompt}</span>
@@ -807,7 +739,7 @@ in the meeting's language. Output only the summary.";
     <div class="actions">
       <button
         class="run"
-        disabled={connecting || running || !provider?.keySet || !model || !prompt.trim() || realtimeNeedsSession}
+        disabled={connecting || running || !provider || !model || !prompt.trim() || realtimeNeedsSession}
         onclick={start}
       >
         {#if connecting || running}<span class="btn-spin"></span>{connecting ? i18n.t.assist.connecting : i18n.t.assist.working}{:else}{selectedKind === "realtime" ? `⚡ ${i18n.t.assist.start}` : `▸ ${i18n.t.assist.start}`}{/if}
@@ -954,6 +886,8 @@ in the meeting's language. Output only the summary.";
     position: relative;
   }
 
+  .model-trigger:disabled { cursor: default; opacity: .75; }
+
   .model-trigger {
     display: inline-flex;
     align-items: center;
@@ -1081,13 +1015,6 @@ in the meeting's language. Output only the summary.";
     white-space: nowrap;
   }
 
-  .mp-cat-dot {
-    flex: none;
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: var(--muted);
-  }
 
   .mp-detail {
     flex: 1;
@@ -1165,22 +1092,6 @@ in the meeting's language. Output only the summary.";
 
   .menu-manage:hover {
     text-decoration: underline;
-  }
-
-  /* ── Key-missing inline ── */
-  .keyrow {
-    display: block;
-    width: calc(100% - 28px);
-    text-align: left;
-    margin: 10px 14px 0;
-    font-family: inherit;
-    font-size: 12.5px;
-    color: var(--stop);
-    background: color-mix(in srgb, var(--stop) 8%, var(--bg));
-    border: 1px solid color-mix(in srgb, var(--stop) 30%, var(--border));
-    border-radius: 8px;
-    padding: 8px 11px;
-    cursor: pointer;
   }
 
   /* ── Prompt ── */

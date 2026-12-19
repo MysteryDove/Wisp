@@ -361,9 +361,28 @@ export const en = {
 
   // AI assist / notes panel (AiNotes.svelte). "✦ Models" / "AI" / "API" / provider names stay
   // English; the template PROMPTS (LLM instructions) are not here — only their menu labels are.
+  assistModels: {
+    title: "Assistant models",
+    intro: "Add the models available in Live Assist and file notes. They share the keys configured under AI models.",
+    provider: "Provider",
+    model: "Chat model ID",
+    label: "Display name",
+    optional: "Optional, e.g. Quick notes",
+    enterId: "Pick a suggestion or enter an ID",
+    credentials: "Keys & custom endpoints",
+    session: "Key valid in Wisp until quit",
+    add: "Add model",
+    configured: "Configured models",
+    empty: "Add a model above to make it available to the assistant.",
+    text: "Chat sends finalized text to the selected endpoint.",
+    audio: "Realtime sends audio and finalized text to OpenAI during a live session.",
+    duplicate: "This model is already configured.",
+    speechOnly: "This ID belongs to a transcription model. Choose a chat model.",
+    invalid: "Check the model ID. OpenRouter uses vendor/model.",
+  },
   assist: {
-    emptyText: "Add an AI model for notes and live hints — your gateway, a local Ollama, or OpenAI.",
-    manageInModels: "Manage in ✦ Models",
+    emptyText: "Add a compatible model and key in Settings to use the assistant.",
+    manageInModels: "Manage assistant models",
     needsKey: (name: string): string => `⚠ ${name} needs an API key — add it`,
     apiKeyNeeded: "API key needed",
     hint: "Hint",

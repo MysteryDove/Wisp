@@ -6,6 +6,8 @@
   import { invoke } from "@tauri-apps/api/core";
   import { appDataDir, join } from "@tauri-apps/api/path";
   import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
+  import { cloudState } from "$lib/cloud.svelte";
+  import AssistantModels from "$lib/AssistantModels.svelte";
   import EndpointsManager from "$lib/EndpointsManager.svelte";
   import NotesSearch from "$lib/NotesSearch.svelte";
   import { i18n } from "$lib/i18n.svelte";
@@ -13,15 +15,23 @@
   let { open = $bindable(false), autoSave = $bindable(false) }: { open?: boolean; autoSave?: boolean } =
     $props();
 
-  type Section = "models" | "search" | "downloads" | "dictation" | "storage";
+  type Section = "models" | "assist" | "search" | "downloads" | "dictation" | "storage";
   const sections = $derived<{ id: Section; label: string }[]>([
     { id: "models", label: i18n.t.settings.aiModels },
+    { id: "assist", label: i18n.t.assistModels.title },
     { id: "search", label: i18n.t.settings.search },
     { id: "downloads", label: i18n.t.settings.downloads },
     { id: "dictation", label: i18n.t.settings.dictation },
     { id: "storage", label: i18n.t.settings.storage },
   ]);
   let section = $state<Section>("models");
+
+  $effect(() => {
+    if (open && cloudState.settingsTarget) {
+      section = cloudState.settingsTarget;
+      cloudState.settingsTarget = null;
+    }
+  });
 
   function close() {
     open = false;
@@ -193,6 +203,8 @@
         <div class="settings-content">
           {#if section === "models"}
             <EndpointsManager />
+          {:else if section === "assist"}
+            <AssistantModels />
           {:else if section === "search"}
             <NotesSearch />
           {:else if section === "downloads"}
