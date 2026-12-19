@@ -43,6 +43,22 @@ export const ASSIST_CATALOG: Record<string, AssistModel[]> = {
   ],
 };
 
+// Fixed editorial order for multilingual meetings, independent of the API's
+// release-date ordering. Missing entries are never injected into the account.
+const priority = {
+  stt: ["elevenlabs/scribe-v2", "microsoft/mai-transcribe-2.5", "qwen/qwen-audio-3.1-asr-flash"],
+  assist: ASSIST_CATALOG.openrouter.map(m => m.id),
+};
+
+export function routerRank(kind: "stt" | "assist", id: string): number {
+  return priority[kind].indexOf(id) + 1;
+}
+
+export function rankedModels<T extends { id: string }>(kind: "stt" | "assist", rows: T[]): T[] {
+  const score = (m: T) => routerRank(kind, m.id) || Number.MAX_SAFE_INTEGER;
+  return [...rows].sort((a, b) => score(a) - score(b));
+}
+
 export function validId(provider: string, id: string): boolean {
   if (!id || id.length > 200 || /\s|[\p{Cc}]/u.test(id) || /^(sk-|gsk_|https?:)/i.test(id)) return false;
   return provider !== "openrouter" || /^~?[a-z0-9._-]+\/[a-z0-9._:-]+$/i.test(id);
@@ -76,5 +92,7 @@ export function choices(providers: CloudProvider[], profiles: Profile[], live: b
       (provider.custom || !provider.models.some(stt => stt.id === m.id)))
       .map(m => ({ ...m, kind: modelKind(provider.id, m.id) }))
       .filter(m => live || m.kind !== "realtime"),
-  })).filter(group => group.models.length);
+  })).filter(group => group.models.length).map(group => group.provider.id === "openrouter"
+    ? { ...group, models: rankedModels("assist", group.models) }
+    : group);
 }

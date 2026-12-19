@@ -99,4 +99,4 @@ wisp-loopback = { path = "../../crates/wisp-loopback" }
 wisp-engine-whisper-cpp = { path = "../../crates/wisp-engine-whisper-cpp" }
 # Total physical memory (GlobalMemoryStatusEx) to recommend a machine-appropriate model. Same
 # `windows` major as wisp-loopback, so no extra version in the tree.
-windows = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+windows = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_Security_Credentials"] }

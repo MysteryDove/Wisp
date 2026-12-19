@@ -46,7 +46,12 @@ fn check_size(samples: usize) -> Result<()> {
     Ok(())
 }
 
-fn multipart(wav: &[u8], model: &str, language: &str, diarize: bool) -> (String, Vec<u8>) {
+pub(super) fn multipart(
+    wav: &[u8],
+    model: &str,
+    language: &str,
+    diarize: bool,
+) -> (String, Vec<u8>) {
     let mut fields = vec![(
         "response_format",
         if diarize { "verbose_json" } else { "json" },

@@ -13,6 +13,7 @@ on:
     paths:
       - ".github/workflows/windows-vulkan.yml"
       - "app/src-tauri/build.rs"
+      - "app/src-tauri/src/router_credentials.rs"
       - "app/src-tauri/Cargo.toml"
       - "app/src-tauri/build_support/**"
       - "app/src-tauri/msvc-runtime-required.txt"
@@ -53,6 +54,27 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+      # Exercise the actual Win32 API in isolation, without building a second
+      # copy of the full Tauri/Whisper test binary. Only a test target is touched.
+      - name: Test Windows Credential Manager
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_dir=$(mktemp -d)
+          cp app/src-tauri/src/router_credentials.rs "$test_dir/lib.rs"
+          cp app/src-tauri/Cargo.lock "$test_dir/Cargo.lock"
+          cat > "$test_dir/Cargo.toml" <<'EOF'
+          [workspace]
+          [package]
+          name = "wisp-credential-check"
+          version = "0.0.0"
+          edition = "2021"
+          [lib]
+          path = "lib.rs"
+          [dependencies]
+          windows = { version = "0.61", features = ["Win32_Security_Credentials"] }
+          EOF
+          cargo test --manifest-path "$test_dir/Cargo.toml" --lib
       - name: Install the Vulkan SDK
         uses: humbletim/install-vulkan-sdk@v1.2
         with:

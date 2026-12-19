@@ -65,6 +65,8 @@ use wisp_screencapture::ScreenCaptureSource;
 mod dictation;
 mod meeting;
 mod permissions;
+#[cfg(windows)]
+mod router_credentials;
 
 /// Event channel the UI listens on for transcript segments.
 const SEGMENT_EVENT: &str = "transcript://segment";
@@ -185,9 +187,10 @@ struct AppState {
     system_muted: Arc<AtomicBool>,
     /// File where the active model id is persisted, so the choice survives a restart.
     active_model_path: PathBuf,
-    /// Per-provider cloud API keys, kept purely on-device (persisted to `cloud_keys_path`).
+    /// In-memory keys. OpenRouter uses Windows Credential Manager or session-only storage.
     cloud_keys: Mutex<HashMap<String, String>>,
-    /// File the cloud API keys persist to — local app data only, never synced or sent anywhere
+    router_vault_error: AtomicBool,
+    /// File the other cloud API keys persist to — local app data only, never synced or sent anywhere
     /// except as the auth header to the provider the key belongs to.
     cloud_keys_path: PathBuf,
     /// User-added custom cloud model ids (provider + wire id), so a just-released model is usable
@@ -1410,6 +1413,8 @@ struct CloudProviderDto {
     name: String,
     key_set: bool,
     assist_key_optional: bool,
+    windows_vault: bool,
+    vault_error: bool,
     /// A masked form of the saved key (e.g. `sk-…a1b2`) for display, or `None` when no key is saved.
     /// The full key never leaves the backend; only this masked hint does.
     key_hint: Option<String>,
@@ -1454,15 +1459,18 @@ fn mask_key(key: &str) -> Option<String> {
 
 /// Loads the on-device cloud API keys (provider → key); an absent or unreadable file yields none.
 fn load_cloud_keys(path: &Path) -> HashMap<String, String> {
-    fs::read_to_string(path)
+    let mut keys: HashMap<String, String> = fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Never restore OpenRouter from plaintext, even if a stale file contains it.
+    keys.remove("openrouter");
+    keys
 }
 
 /// Persists `keys` to `path` (local app data only). Best-effort — a write failure is logged.
 fn save_cloud_keys(path: &Path, keys: &HashMap<String, String>) {
-    // OpenRouter keys are session-only, including when another provider is updated.
+    // OpenRouter is always excluded, even when another provider is updated.
     let persistent: HashMap<_, _> = keys
         .iter()
         .filter(|(id, _)| id.as_str() != "openrouter")
@@ -1498,6 +1506,9 @@ fn list_cloud_providers(state: State<'_, AppState>) -> Result<Vec<CloudProviderD
         .into_iter()
         .map(|p| provider_to_dto(with_custom_models(p, &customs), &keys, &customs, false))
         .collect();
+    if let Some(router) = providers.iter_mut().find(|p| p.windows_vault) {
+        router.vault_error = state.router_vault_error.load(Ordering::Relaxed);
+    }
     providers.extend(endpoints.iter().map(|e| {
         let mut dto = provider_to_dto(e.to_provider(), &keys, &customs, true);
         dto.assist = e.assist.clone();
@@ -1523,6 +1534,8 @@ fn provider_to_dto(
     .to_owned();
     CloudProviderDto {
         key_set: key_hint.is_some(),
+        windows_vault: cfg!(windows) && p.id == "openrouter",
+        vault_error: false,
         assist_key_optional: custom && loopback_endpoint(&p.base_url),
         key_hint,
         keys_url: p.keys_url,
@@ -1558,12 +1571,22 @@ fn set_cloud_key(state: State<'_, AppState>, provider: String, key: String) -> R
         .cloud_keys
         .lock()
         .map_err(|_| "state lock poisoned".to_owned())?;
+    // Update the vault before changing the active key. A rejected replacement
+    // or failed deletion must leave the previous credential usable.
+    #[cfg(windows)]
+    if provider == "openrouter" {
+        router_credentials::store(key.trim())?;
+        state.router_vault_error.store(false, Ordering::Relaxed);
+    }
+    let router = provider == "openrouter";
     if key.trim().is_empty() {
         keys.remove(&provider);
     } else {
         keys.insert(provider, key.trim().to_owned());
     }
-    save_cloud_keys(&state.cloud_keys_path, &keys);
+    if !router {
+        save_cloud_keys(&state.cloud_keys_path, &keys);
+    }
     Ok(())
 }
 
@@ -1587,6 +1610,27 @@ async fn openrouter_models(
     tauri::async_runtime::spawn_blocking(move || wisp_engine_cloud::discover_openrouter(&key))
         .await
         .map_err(|_| "service")?
+}
+
+/// A manual, potentially billable test. Only a model ID and mode come from the UI.
+#[tauri::command]
+async fn test_openrouter_model(
+    state: State<'_, AppState>,
+    model: String,
+    kind: wisp_engine_cloud::ProbeKind,
+) -> Result<String, &'static str> {
+    let key = state
+        .cloud_keys
+        .lock()
+        .map_err(|_| "service")?
+        .get("openrouter")
+        .cloned()
+        .ok_or("auth")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        wisp_engine_cloud::probe_openrouter(&key, &model, kind)
+    })
+    .await
+    .map_err(|_| "service")?
 }
 
 /// Whether an API key is saved for `provider`. Never returns the key itself.
@@ -1980,6 +2024,9 @@ fn remove_cloud_endpoint(state: State<'_, AppState>, id: String) -> Result<(), S
             .cloud_custom_endpoints
             .lock()
             .map_err(|_| "state lock poisoned".to_owned())?;
+        if !endpoints.iter().any(|e| e.id == id) {
+            return Ok(());
+        }
         endpoints.retain(|e| e.id != id);
         save_cloud_endpoints(&state.cloud_custom_endpoints_path, &endpoints);
     }
@@ -5104,7 +5151,15 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             let active_model_path = data_dir.join("active-model");
             let cloud_keys_path = data_dir.join("cloud-keys.json");
-            let cloud_keys = load_cloud_keys(&cloud_keys_path);
+            let mut cloud_keys = load_cloud_keys(&cloud_keys_path);
+            #[cfg(windows)]
+            let restored = router_credentials::load();
+            #[cfg(not(windows))]
+            let restored: Result<Option<String>, &str> = Ok(None);
+            let router_vault_error = AtomicBool::new(restored.is_err());
+            if let Ok(Some(key)) = restored {
+                cloud_keys.insert("openrouter".to_owned(), key);
+            }
             let cloud_custom_models_path = data_dir.join("cloud-custom-models.json");
             let cloud_custom_models = load_cloud_custom_models(&cloud_custom_models_path);
             let cloud_custom_endpoints_path = data_dir.join("cloud-custom-endpoints.json");
@@ -5206,6 +5261,7 @@ pub fn run() {
                 system_muted: Arc::new(AtomicBool::new(false)),
                 active_model_path,
                 cloud_keys: Mutex::new(cloud_keys),
+                router_vault_error,
                 cloud_keys_path,
                 cloud_custom_models: Mutex::new(cloud_custom_models),
                 cloud_custom_models_path,
@@ -5234,6 +5290,7 @@ pub fn run() {
             list_denoise_models,
             list_cloud_providers,
             openrouter_models,
+            test_openrouter_model,
             set_cloud_key,
             cloud_key_set,
             add_cloud_custom_model,
@@ -5543,7 +5600,18 @@ mod tests {
     }
 
     #[test]
-    fn openrouter_key_never_reaches_disk() {
+    fn openrouter_ignores_stale_plaintext_credentials() {
+        let path = temp_path("stale");
+        fs::write(&path, r#"{"openrouter":"old","other":"keep"}"#).unwrap();
+        assert_eq!(
+            load_cloud_keys(&path),
+            HashMap::from([("other".to_owned(), "keep".to_owned())])
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn openrouter_key_never_reaches_plaintext_config() {
         let path = temp_path("session-only");
         save_cloud_keys(
             &path,

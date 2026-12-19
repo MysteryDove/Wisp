@@ -21,7 +21,7 @@
     type ParamSpec,
     type ParamValue,
   } from "$lib/cloud.svelte";
-  import { choices } from "$lib/assistModels";
+  import { choices, routerRank } from "$lib/assistModels";
   import ParamsPanel from "$lib/ParamsPanel.svelte";
   import { i18n } from "$lib/i18n.svelte";
   import { invoke } from "@tauri-apps/api/core";
@@ -663,6 +663,7 @@ in the meeting's language. Output only the summary.";
                   onclick={() => pick(mpProvider, m.id)}
                 >
                   <span class="opt-name">
+                    {#if mpProvider === "openrouter" && routerRank("assist", m.id)}<span class="rt-tag">★ {routerRank("assist", m.id)}</span>{/if}
                     {#if m.kind === "realtime"}<span class="rt-tag">⚡</span>{/if}{m.label}
                   </span>
                   <span class="opt-model">{m.id}</span>

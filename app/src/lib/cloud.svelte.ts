@@ -3,7 +3,7 @@
 // the key manager all read and mutate this, so saving a key in one place updates every other.
 
 import type { RouterCatalog } from "./routerModels";
-import { MODELS_KEY, parseModels, type Profile } from "./assistModels";
+import { rankedModels, routerRank, MODELS_KEY, parseModels, type Profile } from "./assistModels";
 import { invoke } from "@tauri-apps/api/core";
 
 export type CloudModel = {
@@ -41,6 +41,8 @@ export type CloudProvider = {
   name: string;
   keySet: boolean;
   assistKeyOptional?: boolean;
+  windowsVault?: boolean;
+  vaultError?: boolean;
   /** Masked form of the saved key (e.g. `sk-…a1b2`), or null when no key is saved. */
   keyHint: string | null;
   /** The provider's "API keys" console page, for the "Get a key" link. */
@@ -65,13 +67,19 @@ export const cloudState = $state<{ providers: CloudProvider[]; endpointsOpen: bo
 });
 
 // Shared across both Settings tabs, scoped to the current app session.
-export const router = $state<{ catalog: RouterCatalog | null; latency: number; saving: boolean }>({
-  catalog: null, latency: 0, saving: false,
+export const router = $state<{ catalog: RouterCatalog | null; latency: number; saving: boolean; probing: boolean }>({
+  catalog: null, latency: 0, saving: false, probing: false,
 });
 
 /** Reload the provider catalog and key-status flags from the backend. */
 export async function refreshCloud(): Promise<void> {
-  cloudState.providers = await invoke<CloudProvider[]>("list_cloud_providers");
+  const providers = await invoke<CloudProvider[]>("list_cloud_providers");
+  const openrouter = providers.find(p => p.id === "openrouter");
+  if (openrouter) {
+    openrouter.models = rankedModels("stt", openrouter.models)
+      .map(m => ({ ...m, recommended: routerRank("stt", m.id) > 0 }));
+  }
+  cloudState.providers = providers;
 }
 
 /** Save (non-empty `key`) or clear (empty `key`) a provider's API key on this device, then refresh. */
