@@ -7,6 +7,7 @@
   import { appDataDir, join } from "@tauri-apps/api/path";
   import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
   import { cloudState } from "$lib/cloud.svelte";
+  import MinutesSettings from "$lib/MinutesSettings.svelte";
   import AssistantModels from "$lib/AssistantModels.svelte";
   import EndpointsManager from "$lib/EndpointsManager.svelte";
   import NotesSearch from "$lib/NotesSearch.svelte";
@@ -15,10 +16,11 @@
   let { open = $bindable(false), autoSave = $bindable(false) }: { open?: boolean; autoSave?: boolean } =
     $props();
 
-  type Section = "models" | "assist" | "search" | "downloads" | "dictation" | "storage";
+  type Section = "models" | "assist" | "minutes" | "search" | "downloads" | "dictation" | "storage";
   const sections = $derived<{ id: Section; label: string }[]>([
     { id: "models", label: i18n.t.settings.aiModels },
     { id: "assist", label: i18n.t.assistModels.title },
+    { id: "minutes", label: i18n.t.minutes.title },
     { id: "search", label: i18n.t.settings.search },
     { id: "downloads", label: i18n.t.settings.downloads },
     { id: "dictation", label: i18n.t.settings.dictation },
@@ -205,6 +207,8 @@
             <EndpointsManager />
           {:else if section === "assist"}
             <AssistantModels />
+          {:else if section === "minutes"}
+            <MinutesSettings />
           {:else if section === "search"}
             <NotesSearch />
           {:else if section === "downloads"}

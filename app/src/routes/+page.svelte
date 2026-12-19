@@ -15,6 +15,7 @@
   import CaptionOverlay from "$lib/CaptionOverlay.svelte";
   import SpeakerNames from "$lib/SpeakerNames.svelte";
   import { speakerName, editableSpeaker, type SpeakerAliases } from "$lib/speakers";
+  import MeetingMinutes from "$lib/MeetingMinutes.svelte";
   import Library from "$lib/Library.svelte";
   import { i18n, LOCALES } from "$lib/i18n.svelte";
   import {
@@ -2111,6 +2112,9 @@
                 </button>
               {/if}
               <SpeakerNames bind:this={speakerEditor} {meetingId} {segments} bind:aliases />
+              {#if !running && !starting && !stopping && !waitingForFinal && meetingId && markdownPath}
+                {#key meetingId}<MeetingMinutes {meetingId} {aliases} />{/key}
+              {/if}
               {#if running || liveSegments.length}
                 <button
                   class="assist-launch"

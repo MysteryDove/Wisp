@@ -5325,6 +5325,8 @@ pub fn run() {
             meeting::retry_meeting,
             meeting::recover_meetings,
             meeting::meeting_markdown,
+            meeting::meeting_minutes,
+            meeting::generate_minutes,
             meeting::get_speaker_aliases,
             meeting::set_speaker_aliases,
             set_language,

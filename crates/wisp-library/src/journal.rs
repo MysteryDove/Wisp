@@ -15,6 +15,8 @@ use tempfile::NamedTempFile;
 use wisp_core::export::{format_markdown_with_aliases, normalize_speaker_name};
 use wisp_core::{AudioSourceKind, MeetingMeta, SegmentStatus, SpeakerId, TranscriptSegment};
 
+pub mod minutes;
+
 const META: &str = "metadata.json";
 const LOG: &str = "transcript.jsonl";
 const MARKDOWN: &str = "transcript.md";
@@ -467,6 +469,7 @@ pub fn remove(root: &Path, id: &str) -> io::Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
+    minutes::remove_owned(&dir)?;
     for name in [PENDING, MARKDOWN, LOG, META] {
         match fs::remove_file(dir.join(name)) {
             Ok(()) => (),
@@ -588,6 +591,80 @@ mod tests {
         s.status = SegmentStatus::Final;
         s.speaker = Some(SpeakerId(0));
         s
+    }
+
+    #[test]
+    fn minutes_use_latest_names_and_never_replace_transcript() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let id = "meeting-01";
+        let mut db = crate::Library::open_in_memory().unwrap();
+        db.save_note(id, &MeetingMeta::default(), 9000, &[line(0, "Hello")])
+            .unwrap();
+        let (note, rows) = db.get_note(id).unwrap().unwrap();
+        let prepare = |rev| minutes::Draft::prepare(root, &note, &rows, rev);
+        let publish = |draft: minutes::Draft, text: &str| {
+            draft.publish(root, "local".into(), "model".into(), text)
+        };
+
+        assert!(minutes::read(root, id).unwrap().is_none());
+        let draft = prepare(None).unwrap();
+        assert!(draft.input.contains("Hello"));
+        let dir = root.join(id);
+        let transcript = fs::read(dir.join(MARKDOWN)).unwrap();
+        let log = fs::read(dir.join(LOG)).unwrap();
+        let first = publish(draft, "# Summary").unwrap();
+        assert_eq!(first.path, dir.join("minutes.md"));
+        assert_eq!(transcript, fs::read(dir.join(MARKDOWN)).unwrap());
+        assert!(prepare(None).is_err());
+        let again = || prepare(Some(first.revision.clone())).unwrap();
+        assert!(publish(again(), " ").is_err());
+        let in_progress = again();
+        rename_speakers(root, id, &Aliases::from([(0, "小林".to_string())])).unwrap();
+        assert!(publish(in_progress, "outdated").is_err());
+        let saved = minutes::read(root, id).unwrap().unwrap();
+        assert!(saved.stale);
+        assert_eq!(saved.body, "# Summary");
+        let renamed = fs::read(dir.join(MARKDOWN)).unwrap();
+        let latest = again();
+        assert!(latest.input.contains("小林"));
+        assert!(!latest.input.contains("# Summary"));
+        let second = publish(latest, "# 小林").unwrap();
+        assert!(!minutes::read(root, id).unwrap().unwrap().stale);
+        assert_eq!(fs::read(dir.join(MARKDOWN)).unwrap(), renamed);
+        assert_eq!(fs::read(dir.join(LOG)).unwrap(), log);
+        let last = prepare(Some(second.revision)).unwrap();
+        remove(root, id).unwrap();
+        assert!(!dir.exists());
+        assert!(publish(last, "deleted").is_err());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn minutes_require_a_finished_meeting_and_protect_external_edits() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let id = "meeting-01";
+        let mut j = start(root);
+        let turn = line(0, "Hello");
+        j.append(&turn).unwrap();
+        let mut db = crate::Library::open_in_memory().unwrap();
+        db.save_note(id, &MeetingMeta::default(), 9000, &[turn])
+            .unwrap();
+        let (note, rows) = db.get_note(id).unwrap().unwrap();
+        let prepare = || minutes::Draft::prepare(root, &note, &rows, None);
+        let snap = j.finish().unwrap();
+        assert!(prepare().is_err());
+        snap.mark_complete().unwrap();
+        let draft = prepare().unwrap();
+        let path = root.join(id).join("minutes.md");
+        fs::write(&path, "personal notes").unwrap();
+        assert!(draft
+            .publish(root, "local".into(), "model".into(), "new")
+            .is_err());
+        assert!(prepare().is_err());
+        remove(root, id).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "personal notes");
     }
 
     #[test]

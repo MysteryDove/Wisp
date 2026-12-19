@@ -7,6 +7,7 @@
   import { openPath } from "@tauri-apps/plugin-opener";
   import { i18n } from "$lib/i18n.svelte";
   import Modal from "$lib/Modal.svelte";
+  import MeetingMinutes from "$lib/MeetingMinutes.svelte";
   import SpeakerNames from "$lib/SpeakerNames.svelte";
   import { editableSpeaker, speakerName, type SpeakerAliases } from "$lib/speakers";
 
@@ -235,6 +236,11 @@
         {/if}
         {#if markdown}
           <button class="open-md" onclick={openMarkdown} title={markdown}>{i18n.t.library.openMarkdown}</button>
+        {/if}
+        {#if !aliasError && detail.segments.length}
+          {#key detail.meeting.id}
+            <MeetingMinutes meetingId={detail.meeting.id} {aliases} onwritten={refreshMarkdown} />
+          {/key}
         {/if}
         <button class="del-btn" onclick={() => askDelete(detail!.meeting.id)}>
           {i18n.t.library.delete}

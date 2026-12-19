@@ -59,7 +59,7 @@ export type CloudProvider = {
 
 // A `$state` object (not a bare primitive) so the proxy is shared across every importer and stays
 // reactive — and so `cloudState.endpointsOpen` is bindable from the Modal.
-export const cloudState = $state<{ providers: CloudProvider[]; endpointsOpen: boolean; profiles: Profile[]; settingsTarget: "models" | "assist" | null }>({
+export const cloudState = $state<{ providers: CloudProvider[]; endpointsOpen: boolean; profiles: Profile[]; settingsTarget: "models" | "assist" | "minutes" | null }>({
   profiles: parseModels(localStorage.getItem(MODELS_KEY)),
   settingsTarget: null,
   providers: [],
