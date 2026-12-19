@@ -1207,8 +1207,27 @@ fn model_deletable(has_files: bool, on_disk: bool) -> bool {
     has_files && on_disk
 }
 
+// The shared catalog describes the original Metal build. The backend label here
+// reflects the build, not a claim that a particular device was selected at runtime.
+fn apply_vulkan_labels(d: &mut ModelDescriptor) {
+    if d.family == ModelFamily::WhisperCpp {
+        d.display_name = d.display_name.replace("GPU (Metal)", "GPU (Vulkan)");
+        d.description = d
+            .description
+            .replace("GPU (Metal)", "GPU (Vulkan, CPU fallback)");
+    }
+}
+
+fn platform_coreml_asset(d: &ModelDescriptor) -> Option<wisp_models::CoremlAsset> {
+    if cfg!(target_os = "macos") {
+        coreml_asset(d)
+    } else {
+        None
+    }
+}
+
 fn to_model_info(
-    d: ModelDescriptor,
+    mut d: ModelDescriptor,
     store: &FsModelStore,
     active: Option<&ModelId>,
     live_rec: Option<&ModelId>,
@@ -1224,7 +1243,10 @@ fn to_model_info(
     let size_bytes = d.total_size_bytes();
     let deletable = model_deletable(!d.files.is_empty(), store.local_path(&d.id).is_some());
 
-    let coreml = coreml_asset(&d);
+    if cfg!(all(target_os = "windows", feature = "whisper-vulkan")) {
+        apply_vulkan_labels(&mut d);
+    }
+    let coreml = platform_coreml_asset(&d);
     let coreml_installed = coreml
         .as_ref()
         .is_some_and(|a| store.coreml_installed(&d.id, a));
@@ -2971,7 +2993,7 @@ async fn download_coreml(
         .available()
         .into_iter()
         .find(|d| d.id == model_id)
-        .and_then(|d| coreml_asset(&d))
+        .and_then(|d| platform_coreml_asset(&d))
         .ok_or_else(|| format!("no Core ML encoder for {id}"))?;
     let emitter = app.clone();
     let progress_id = format!("coreml:{id}");
@@ -5275,6 +5297,26 @@ mod tests {
     /// A unique temp path per test, so parallel runs don't collide on the shared temp dir.
     fn temp_path(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("wisp-cloud-keys-{}-{tag}.json", std::process::id()))
+    }
+
+    #[test]
+    fn vulkan_picker_uses_windows_labels_and_coreml_is_mac_only() {
+        let mut count = 0;
+        for mut d in builtin_catalog() {
+            let name = d.display_name.clone();
+            apply_vulkan_labels(&mut d);
+            if d.family == ModelFamily::WhisperCpp {
+                count += 1;
+                assert!(d.display_name.contains("Vulkan"));
+                assert!(!d.description.contains("Metal"));
+            } else {
+                assert_eq!(d.display_name, name);
+            }
+            if !cfg!(target_os = "macos") {
+                assert!(platform_coreml_asset(&d).is_none());
+            }
+        }
+        assert!(count > 0);
     }
 
     #[test]

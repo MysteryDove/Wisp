@@ -1,6 +1,6 @@
 # Wisp 会议字幕与记录
 
-本分支需要从源码构建。先在仓库根目录运行 `git submodule update --init --recursive` 拉取 whisper.cpp。上游的安装包不包含本分支的改动。
+Windows 可在本分支的 GitHub Actions 中下载 `wisp-windows-gpu-installer`，解压后运行安装程序。自行编译时先在仓库根目录运行 `git submodule update --init --recursive` 拉取 whisper.cpp。上游的安装包不包含本分支的改动。
 
 ## 开会前
 
