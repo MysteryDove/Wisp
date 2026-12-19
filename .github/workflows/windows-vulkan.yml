@@ -57,13 +57,13 @@ jobs:
       # Exercise the actual Win32 API in isolation, without building a second
       # copy of the full Tauri/Whisper test binary. Only a test target is touched.
       - name: Test Windows Credential Manager
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
-          test_dir=$(mktemp -d)
-          cp app/src-tauri/src/router_credentials.rs "$test_dir/lib.rs"
-          cp app/src-tauri/Cargo.lock "$test_dir/Cargo.lock"
-          cat > "$test_dir/Cargo.toml" <<'EOF'
+          $testDir = Join-Path $env:RUNNER_TEMP "wisp-credential-check"
+          New-Item -ItemType Directory -Force -Path $testDir | Out-Null
+          Copy-Item app/src-tauri/src/router_credentials.rs "$testDir/lib.rs"
+          Copy-Item app/src-tauri/Cargo.lock "$testDir/Cargo.lock"
+          @'
           [workspace]
           [package]
           name = "wisp-credential-check"
@@ -73,8 +73,8 @@ jobs:
           path = "lib.rs"
           [dependencies]
           windows = { version = "0.61", features = ["Win32_Security_Credentials"] }
-          EOF
-          cargo test --manifest-path "$test_dir/Cargo.toml" --lib
+          '@ | Set-Content -Path "$testDir/Cargo.toml" -Encoding utf8
+          cargo test --manifest-path "$testDir/Cargo.toml" --lib
       - name: Install the Vulkan SDK
         uses: humbletim/install-vulkan-sdk@v1.2
         with:
