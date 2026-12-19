@@ -17,7 +17,7 @@ pub mod window;
 
 pub use gate::{remap_to_original, GatedClip};
 pub use pipeline::{Pipeline, DEFAULT_SILENCE_HANGOVER};
-pub use segmenter::{EnergySegmenter, Segmenter, Utterance};
+pub use segmenter::{EnergySegmenter, FinalOnly, Segmenter, Utterance};
 pub use session::{EventSink, LiveStream, Session};
 pub use transcriber::Transcriber;
 pub use vad::{EnergyVad, Vad};

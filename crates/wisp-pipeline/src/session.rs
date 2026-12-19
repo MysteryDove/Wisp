@@ -131,6 +131,16 @@ impl Session {
         let stop = Arc::new(AtomicBool::new(false));
         let (job_tx, job_rx) = mpsc::channel::<Job>();
 
+        // In a mic + loopback meeting the mic already identifies the local participant. Reserve
+        // the shared diarizer's first cluster for the first remote voice regardless of job order.
+        if streams.iter().any(|s| s.kind == AudioSourceKind::System)
+            && streams
+                .iter()
+                .any(|s| s.kind == AudioSourceKind::Microphone)
+        {
+            transcriber.skip_mic_diarization();
+        }
+
         // Most-recent partial-decode time (ms), shared so the capture threads can pace partials to
         // what this machine actually decodes — snappier on a fast Mac, backing off on a slow one.
         let decode_ms = Arc::new(AtomicU64::new(PARTIAL_DEFAULT.as_millis() as u64));
@@ -727,6 +737,52 @@ mod tests {
     }
 
     #[test]
+    fn only_a_shared_meeting_skips_mic_diarization() {
+        use wisp_core::diarize::Diarizer;
+        use wisp_core::transcript::SpeakerId;
+
+        struct CountingDiarizer(Arc<AtomicU64>);
+        impl Diarizer for CountingDiarizer {
+            fn identify(&mut self, _: &[f32], _: u32) -> Result<SpeakerId> {
+                Ok(SpeakerId(self.0.fetch_add(1, Ordering::Relaxed) as u32))
+            }
+        }
+
+        use AudioSourceKind::{Microphone, System};
+        for kinds in [&[Microphone, System][..], &[Microphone], &[System]] {
+            let streams = kinds
+                .iter()
+                .map(|&kind| LiveStream {
+                    segmenter: segmenter(),
+                    source: Box::new(MockAudioSource::new(vec![frame(0.5, 0)])),
+                    denoiser: None,
+                    kind,
+                })
+                .collect();
+            let calls = Arc::new(AtomicU64::new(0));
+            let transcriber = transcriber(kinds.iter().map(|_| canned("hello")).collect())
+                .with_diarizer(Box::new(CountingDiarizer(calls.clone())));
+            let (tx, rx) = mpsc::channel();
+            let sink = Box::new(move |event| {
+                if let TranscriptEvent::Segment(s) = event {
+                    tx.send((s.source, s.speaker)).unwrap();
+                }
+            });
+            Session::spawn_live_multi(streams, transcriber, sink)
+                .join()
+                .unwrap();
+
+            assert_eq!(calls.load(Ordering::Relaxed), 1, "{kinds:?}");
+            let labels: Vec<_> = rx.try_iter().collect();
+            assert_eq!(labels.len(), kinds.len());
+            for &kind in kinds {
+                let expected = (kind == System || kinds.len() == 1).then_some(SpeakerId(0));
+                assert!(labels.contains(&(kind, expected)), "{labels:?}");
+            }
+        }
+    }
+
+    #[test]
     fn spawn_live_multi_tags_each_stream_with_its_own_kind_and_unique_ids() {
         // Two streams — mic and system — share one engine and one sink. Each yields a single final;
         // spawn_live_multi must tag every segment with its own stream's kind (overriding the shared
@@ -1150,8 +1206,7 @@ mod tests {
         assert_eq!(partials[0].1, AudioSourceKind::System);
     }
 
-    #[test]
-    fn capture_emits_a_partial_then_a_final_sharing_one_id() {
+    fn capture_open_utterance(final_only: bool) -> Vec<Job> {
         // Never closes on push, always exposes an in-progress partial, closes on flush (stream end)
         // — so we can observe the partial cadence and the shared id deterministically.
         struct OpenSegmenter {
@@ -1176,13 +1231,13 @@ mod tests {
             }
         }
 
-        // Seven 100 ms frames cross the 600 ms partial interval exactly once before the source ends.
+        // Seven 100 ms frames cross the 500 ms partial interval exactly once before the source ends.
         let frames: Vec<AudioFrame> = (0u64..7).map(|i| frame(0.5, i * 100)).collect();
         let source = MockAudioSource::new(frames);
-        let seg = OpenSegmenter {
+        let seg = Box::new(OpenSegmenter {
             partial_len: 800,
             final_len: 1_600,
-        };
+        });
 
         let (tx, rx) = mpsc::channel();
         let stop = AtomicBool::new(false);
@@ -1190,7 +1245,11 @@ mod tests {
         let decode_ms = AtomicU64::new(PARTIAL_DEFAULT.as_millis() as u64);
         let next_id = AtomicU64::new(0);
         let stream = LiveStream {
-            segmenter: Box::new(seg),
+            segmenter: if final_only {
+                Box::new(crate::FinalOnly::new(seg))
+            } else {
+                seg
+            },
             source: Box::new(source),
             denoiser: None,
             kind: AudioSourceKind::Microphone,
@@ -1198,7 +1257,21 @@ mod tests {
         run_capture(stream, &tx, &decode_ms, &stop, &next_id).unwrap();
         drop(tx);
 
-        let jobs: Vec<Job> = rx.try_iter().collect();
+        rx.try_iter().collect()
+    }
+
+    #[test]
+    fn final_only_capture_queues_one_batch_decode_despite_preview_cadence() {
+        let jobs = capture_open_utterance(true);
+        assert!(matches!(
+            jobs.as_slice(),
+            [Job::Final(0, AudioSourceKind::Microphone, u)] if u.audio.len() == 1_600
+        ));
+    }
+
+    #[test]
+    fn capture_emits_a_partial_then_a_final_sharing_one_id() {
+        let jobs = capture_open_utterance(false);
         assert_eq!(
             jobs.len(),
             2,

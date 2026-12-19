@@ -15,6 +15,8 @@ pub enum CloudProtocol {
     /// OpenAI `/v1/audio/transcriptions` — and every OpenAI-compatible endpoint (e.g. Groq),
     /// reached by overriding `base_url`.
     OpenAi,
+    /// OpenRouter STT with model-specific diarization options and speaker metadata.
+    OpenRouter,
     /// Google Gemini `models/{model}:generateContent` with inline base64 audio; the key is a `?key=`
     /// query parameter and the transcript comes back as the candidate's text.
     Gemini,

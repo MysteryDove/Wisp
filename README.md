@@ -20,6 +20,8 @@ Your microphone **and** the meeting's audio become a live, per-speaker transcrip
 
 **English** · [简体中文](README.zh-Hans.md)
 
+[Meeting workflow guide (中文)](docs/meetings.md) · [Windows NVIDIA (中文)](docs/windows-nvidia.md)
+
 <br>
 
 [![Download for macOS](https://img.shields.io/badge/Download-macOS%20·%20Apple%20Silicon-1a1915?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/ppXD/Wisp/releases)

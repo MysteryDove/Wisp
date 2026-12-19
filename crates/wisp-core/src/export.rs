@@ -3,6 +3,7 @@
 //! Pure formatting over [`TranscriptSegment`]s, so it's fully unit-tested and reused by any shell
 //! (the desktop app today, a CLI later).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::transcript::{AudioSourceKind, SpeakerId, TranscriptSegment};
@@ -79,6 +80,10 @@ const MAX_PARAGRAPH_CHARS: usize = 240;
 /// Engines (and our windowing) emit one segment per utterance, which reads as a wall of short lines;
 /// grouping turns that into document-like paragraphs without touching the fine SRT/VTT cues.
 pub fn group_paragraphs(segments: &[TranscriptSegment]) -> Vec<Paragraph> {
+    group_turns(segments, false)
+}
+
+fn group_turns(segments: &[TranscriptSegment], single_local_voice: bool) -> Vec<Paragraph> {
     let mut paragraphs: Vec<Paragraph> = Vec::new();
 
     for segment in segments {
@@ -87,15 +92,20 @@ pub fn group_paragraphs(segments: &[TranscriptSegment]) -> Vec<Paragraph> {
             continue;
         }
 
+        let speaker = if single_local_voice && segment.source == AudioSourceKind::Microphone {
+            None
+        } else {
+            segment.speaker
+        };
         match paragraphs.last_mut() {
-            Some(para) if continues(para, segment) => {
+            Some(para) if continues(para, segment, speaker) => {
                 para.text = join_text(&para.text, text);
                 para.end = segment.end;
             }
             _ => paragraphs.push(Paragraph {
                 start: segment.start,
                 end: segment.end,
-                speaker: segment.speaker,
+                speaker,
                 source: segment.source,
                 text: text.to_owned(),
             }),
@@ -107,9 +117,9 @@ pub fn group_paragraphs(segments: &[TranscriptSegment]) -> Vec<Paragraph> {
 
 /// Whether `segment` continues `para`: same stream and speaker, a short-enough pause, and still under
 /// the cap. The source check keeps a meeting's Me / Them turns in separate blocks.
-fn continues(para: &Paragraph, segment: &TranscriptSegment) -> bool {
+fn continues(para: &Paragraph, segment: &TranscriptSegment, speaker: Option<SpeakerId>) -> bool {
     para.source == segment.source
-        && para.speaker == segment.speaker
+        && para.speaker == speaker
         && segment.start.saturating_sub(para.end) <= PARAGRAPH_GAP
         && para.text.chars().count() < MAX_PARAGRAPH_CHARS
 }
@@ -170,9 +180,74 @@ pub struct MeetingMeta {
 /// participants, engine, language), an optional `## Summary`, then a `## Transcript` of diarized,
 /// timestamped, Me/Them-labelled paragraphs — human-readable and clean for an LLM/agent to consume.
 pub fn format_markdown(segments: &[TranscriptSegment], meta: &MeetingMeta) -> String {
-    let paragraphs = group_paragraphs(segments);
+    render_markdown(segments, meta, None)
+}
 
-    let mut out = front_matter(&paragraphs, meta);
+/// Uses the same per-meeting labels as the live view. Raw IDs are never renumbered on export.
+pub fn format_markdown_with_aliases(
+    segments: &[TranscriptSegment],
+    meta: &MeetingMeta,
+    aliases: &BTreeMap<u32, String>,
+) -> String {
+    render_markdown(segments, meta, Some(aliases))
+}
+
+/// Mirrors normalizeSpeakerName in app/src/lib/speakers.ts. Single-line names only, including
+/// when a journal was edited outside Wisp. An empty result resets this speaker's display name.
+pub fn normalize_speaker_name(name: &str) -> String {
+    let mut label = String::new();
+    let mut length = 0;
+    for ch in name.chars() {
+        if ch.is_control()
+            || ch.is_whitespace()
+            || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        {
+            if label.is_empty() || label.ends_with(' ') {
+                continue;
+            }
+            label.push(' ');
+        } else {
+            label.push(ch);
+        }
+        length += 1;
+        if length == 64 {
+            break;
+        }
+    }
+    if label.ends_with(' ') {
+        label.pop();
+    }
+    label
+}
+
+// YAML and Markdown need different escapes. Keep the participants array as plain names, and
+// avoid a name closing the bold label or introducing a link/HTML in the rendered transcript.
+fn markdown_name(name: &str) -> String {
+    let mut escaped = String::new();
+    for ch in name.chars() {
+        if matches!(
+            ch,
+            '\\' | '*' | '_' | '[' | ']' | '`' | '<' | '>' | '&' | '~' | '|'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+fn render_markdown(
+    segments: &[TranscriptSegment],
+    meta: &MeetingMeta,
+    aliases: Option<&BTreeMap<u32, String>>,
+) -> String {
+    // Older dual-input captures can contain overlapping mic and system speaker IDs.
+    // Reserve IDs for the system in that case, but keep all voices for an in-room mic.
+    let single_local_voice =
+        aliases.is_some() && segments.iter().any(|s| s.source == AudioSourceKind::System);
+    let paragraphs = group_turns(segments, single_local_voice);
+
+    let mut out = front_matter(&paragraphs, meta, aliases);
 
     out.push_str(&format!(
         "# {}\n\n",
@@ -193,8 +268,12 @@ pub fn format_markdown(segments: &[TranscriptSegment], meta: &MeetingMeta) -> St
     out.push_str("## Transcript\n\n");
     for para in &paragraphs {
         let stamp = short_timestamp(para.start);
-        match meeting_label(para) {
-            Some(who) => out.push_str(&format!("**[{stamp}] {who}:** {}\n\n", para.text)),
+        match meeting_label(para, aliases) {
+            Some(who) => out.push_str(&format!(
+                "**[{stamp}] {}:** {}\n\n",
+                markdown_name(&who),
+                para.text
+            )),
             None => out.push_str(&format!("**[{stamp}]** {}\n\n", para.text)),
         }
     }
@@ -204,7 +283,11 @@ pub fn format_markdown(segments: &[TranscriptSegment], meta: &MeetingMeta) -> St
 
 /// The YAML front-matter block — only the fields present/derivable, so a bare file export stays minimal
 /// while a full meeting carries its context.
-fn front_matter(paragraphs: &[Paragraph], meta: &MeetingMeta) -> String {
+fn front_matter(
+    paragraphs: &[Paragraph],
+    meta: &MeetingMeta,
+    aliases: Option<&BTreeMap<u32, String>>,
+) -> String {
     let mut lines: Vec<String> = Vec::new();
 
     lines.push(format!(
@@ -218,7 +301,7 @@ fn front_matter(paragraphs: &[Paragraph], meta: &MeetingMeta) -> String {
         lines.push(format!("duration: {}", full_timestamp(duration)));
     }
 
-    let participants = participants(paragraphs);
+    let participants = participants(paragraphs, aliases);
     if !participants.is_empty() {
         let joined = participants
             .iter()
@@ -238,10 +321,10 @@ fn front_matter(paragraphs: &[Paragraph], meta: &MeetingMeta) -> String {
 }
 
 /// The distinct speaker labels in first-seen order — the meeting's participant list.
-fn participants(paragraphs: &[Paragraph]) -> Vec<String> {
+fn participants(paragraphs: &[Paragraph], aliases: Option<&BTreeMap<u32, String>>) -> Vec<String> {
     let mut seen: Vec<String> = Vec::new();
     for para in paragraphs {
-        if let Some(label) = meeting_label(para) {
+        if let Some(label) = meeting_label(para, aliases) {
             if !seen.contains(&label) {
                 seen.push(label);
             }
@@ -250,10 +333,30 @@ fn participants(paragraphs: &[Paragraph]) -> Vec<String> {
     seen
 }
 
-/// A meeting-aware speaker label for a paragraph: the local mic is "Me"; the system/far end is "Them"
-/// (with the diarized speaker number when known); any other source (a file) is just "Speaker N" when
-/// diarized, else unlabelled.
-fn meeting_label(para: &Paragraph) -> Option<String> {
+/// A, B, ... Z, AA, AB, ... Mirrors speakerLetter in app/src/lib/speakers.ts.
+fn speaker_letter(mut id: u32) -> String {
+    let mut label = String::new();
+    loop {
+        label.insert(0, char::from(b'A' + (id % 26) as u8));
+        if id < 26 {
+            return label;
+        }
+        id = id / 26 - 1;
+    }
+}
+
+/// Diarized room mics and remote voices share the same display rules.
+/// Keep the old numeric labels for callers which have not opted into meeting aliases.
+fn meeting_label(para: &Paragraph, aliases: Option<&BTreeMap<u32, String>>) -> Option<String> {
+    if let (Some(names), Some(SpeakerId(id))) = (aliases, para.speaker) {
+        return Some(
+            names
+                .get(&id)
+                .map(|name| normalize_speaker_name(name))
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| speaker_letter(id)),
+        );
+    }
     match para.source {
         AudioSourceKind::Microphone => Some("Me".to_owned()),
         AudioSourceKind::System => Some(match para.speaker {
@@ -464,6 +567,95 @@ mod tests {
         // System + a diarized speaker → "Them (Speaker 2)" (SpeakerId is 0-based, label 1-based).
         assert!(
             md.contains("**[0:00] Them (Speaker 2):** over here"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn meeting_aliases_label_each_turn_and_participants_without_mutating_ids() {
+        let mut a = seg_src("開会します", 0, 900, AudioSourceKind::System);
+        a.speaker = Some(SpeakerId(0));
+        let mut mic = seg_src("收到", 1_000, 1_500, AudioSourceKind::Microphone);
+        mic.speaker = Some(SpeakerId(0));
+        let mut b = seg_src("Here", 2_000, 2_900, AudioSourceKind::System);
+        b.speaker = Some(SpeakerId(1));
+        let unknown = seg_src("Hello", 6_000, 6_300, AudioSourceKind::System);
+        let mut again = a.clone();
+        again.start = Duration::from_secs(4);
+        again.end = Duration::from_secs(5);
+        let segments = [a, mic, b, again, unknown];
+        let aliases = std::collections::BTreeMap::from([
+            (0, "  佐藤  ".to_string()),
+            (1, " \t ".to_string()),
+            (2, "Unused".to_string()),
+        ]);
+        let md = format_markdown_with_aliases(&segments, &MeetingMeta::default(), &aliases);
+        assert!(
+            md.contains("participants: [\"佐藤\", \"Me\", \"B\", \"Them\"]"),
+            "{md}"
+        );
+        assert!(md.contains("**[0:00] 佐藤:** 開会します"));
+        assert!(md.contains("**[0:04] 佐藤:** 開会します"));
+        assert!(md.contains("**[0:01] Me:** 收到"));
+        assert!(md.contains("**[0:02] B:** Here"));
+        assert!(md.contains("**[0:06] Them:** Hello"));
+        assert_eq!(segments[0].speaker, Some(SpeakerId(0)));
+    }
+
+    #[test]
+    fn room_mic_only_identifies_each_speaker_but_legacy_dual_input_keeps_one_local_voice() {
+        let mut a = seg_src("hello", 0, 900, AudioSourceKind::Microphone);
+        a.speaker = Some(SpeakerId(0));
+        let mut b = seg_src("there", 1_000, 1_500, AudioSourceKind::Microphone);
+        b.speaker = Some(SpeakerId(1));
+        let unassigned = seg_src("welcome", 2_000, 2_500, AudioSourceKind::Microphone);
+        let mut segments = vec![a, b, unassigned];
+        let names = BTreeMap::from([(0, "阿信".to_owned())]);
+        let meta = MeetingMeta::default();
+        let room = format_markdown_with_aliases(&segments, &meta, &names);
+        assert!(
+            room.contains("participants: [\"阿信\", \"B\", \"Me\"]"),
+            "{room}"
+        );
+        assert!(room.contains("**[0:00] 阿信:** hello"));
+        assert!(room.contains("**[0:01] B:** there"));
+        assert!(room.contains("**[0:02] Me:** welcome"));
+
+        let mut system = seg_src("yes", 3_000, 3_500, AudioSourceKind::System);
+        system.speaker = Some(SpeakerId(0));
+        segments.push(system);
+        let dual = format_markdown_with_aliases(&segments, &meta, &names);
+        assert!(dual.contains("participants: [\"Me\", \"阿信\"]"), "{dual}");
+        assert!(dual.contains("**[0:00] Me:** hello there welcome"));
+        assert!(dual.contains("**[0:03] 阿信:** yes"));
+        assert_eq!(segments[0].speaker, Some(SpeakerId(0)));
+    }
+
+    #[test]
+    fn unassigned_aliases_extend_past_z_and_remain_stable_in_reordered_transcripts() {
+        let segments = [
+            seg_with_speaker("first", 0, 100, 26),
+            seg_with_speaker("second", 200, 300, 25),
+            seg_with_speaker("third", 400, 500, 0),
+        ];
+        let md =
+            format_markdown_with_aliases(&segments, &MeetingMeta::default(), &Default::default());
+        assert!(md.contains("participants: [\"AA\", \"Z\", \"A\"]"), "{md}");
+    }
+
+    #[test]
+    fn meeting_names_are_bounded_single_line_plain_text() {
+        assert_eq!(
+            normalize_speaker_name("   山田\t太郎 \r\n\u{202e}abc  "),
+            "山田 太郎 abc"
+        );
+        assert_eq!(normalize_speaker_name(&"声".repeat(100)), "声".repeat(64));
+        let names = std::collections::BTreeMap::from([(0, "Jin \"T\" <tag>**\n# Hi".to_owned())]);
+        let segments = [seg_with_speaker("test", 0, 100, 0)];
+        let md = format_markdown_with_aliases(&segments, &MeetingMeta::default(), &names);
+        assert!(md.contains("participants: [\"Jin \\\"T\\\" <tag>** # Hi\"]"));
+        assert!(
+            md.contains("Jin \"T\" \\<tag\\>\\*\\* # Hi:** test"),
             "{md}"
         );
     }

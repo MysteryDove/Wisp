@@ -1,15 +1,17 @@
 //! SQLite-backed meeting knowledge base for Wisp.
 //!
-//! Persists each finished meeting (metadata + finalized transcript segments) and indexes it for
-//! full-text search. SQLite is the source of truth; Markdown is rendered on demand from the same
-//! [`wisp_core`] domain types (via [`wisp_core::export::format_markdown`]). The store is engine- and
+//! [`journal`] saves finalized segments as they arrive and renders Markdown at the end of a
+//! meeting or during recovery. SQLite stores finished meetings and indexes them for full-text
+//! search. Both use the same [`wisp_core`] domain types. The store is engine- and
 //! shell-agnostic — the desktop app is one caller, a CLI or sync agent could be another.
 //!
 //! Full-text search is always on; semantic and hybrid search are optional, enabled by configuring
 //! an [`Embedder`]. RAG builds on this later.
 
 mod embed;
+pub mod journal;
 mod record;
+pub mod recorder;
 mod store;
 
 pub use embed::Embedder;

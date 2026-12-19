@@ -30,7 +30,9 @@ use wisp_core::denoise::Denoiser;
 use wisp_core::diarize::{attribute_speakers_by_word, ClipDiarizer, SpeakerSpan};
 use wisp_core::engine::{AsrEngine, ClipOptions, StreamingAsrEngine};
 use wisp_core::error::{Result as WispResult, WispError};
-use wisp_core::export::{format_markdown, format_transcript, ExportFormat, MeetingMeta};
+use wisp_core::export::{
+    format_markdown, format_markdown_with_aliases, format_transcript, ExportFormat, MeetingMeta,
+};
 use wisp_core::model::{ModelDescriptor, ModelFamily, ModelFile, ModelId, ModelStore, Quant};
 use wisp_core::params::{ParamKind, ParamSpec, ParamValue, ParamValues};
 use wisp_core::task::run_within;
@@ -61,6 +63,7 @@ use wisp_pipeline::{
 use wisp_screencapture::ScreenCaptureSource;
 
 mod dictation;
+mod meeting;
 mod permissions;
 
 /// Event channel the UI listens on for transcript segments.
@@ -162,7 +165,7 @@ struct AppState {
     file_busy: Arc<AtomicBool>,
     /// Committed finals from the current/most-recent live session (both mic and system streams),
     /// retained so the meeting can be exported after it ends. Cleared when a new session starts.
-    live_segments: Mutex<Vec<TranscriptSegment>>,
+    archive: meeting::Archive,
     /// The on-disk meeting knowledge base (SQLite). Finished meetings are saved, listed, and searched
     /// here; a single connection behind a mutex (a personal library has no concurrency needs).
     library: Mutex<Library>,
@@ -703,6 +706,8 @@ fn silero_model_path(app: &AppHandle) -> Option<PathBuf> {
 
 /// Per-session live transcription settings, read from app state when a session starts.
 struct LiveSettings {
+    capture: Arc<meeting::Capture>,
+    dual_input: bool,
     language: String,
     /// Denoiser id (`"rnnoise"`, `"denoise-gtcrn"`), or `None` for off.
     denoiser: Option<String>,
@@ -854,7 +859,7 @@ fn spawn_session(
         .as_deref()
         .and_then(|id| build_denoiser(id, settings.denoise_dir.as_deref()));
 
-    let sink = build_live_sink(app, dedup);
+    let sink = build_live_sink(app, dedup, settings.capture.clone());
 
     let (descriptor, dir) = match engine_source {
         // Cloud realtime self-segments and denoises server-side, so it drives the streaming pipeline
@@ -869,8 +874,9 @@ fn spawn_session(
             // Surface session errors (bad key/model, server error, dropped connection) to the UI so
             // a cloud failure is never silent. Runs off the audio thread.
             let app_err = app.clone();
+            let id = settings.capture.id.clone();
             let on_error: Box<dyn Fn(&str) + Send> = Box::new(move |msg: &str| {
-                let _ = app_err.emit(LIVE_ERROR_EVENT, msg.to_owned());
+                let _ = app_err.emit_to("main", LIVE_ERROR_EVENT, (&id, msg));
             });
 
             let engine = build_realtime_engine(*streaming, model, key, params, on_error)?;
@@ -888,15 +894,20 @@ fn spawn_session(
             params,
         } => {
             let app_err = app.clone();
+            let id = settings.capture.id.clone();
             let on_error: Box<dyn Fn(&str) + Send> = Box::new(move |msg: &str| {
-                let _ = app_err.emit(LIVE_ERROR_EVENT, msg.to_owned());
+                let _ = app_err.emit_to("main", LIVE_ERROR_EVENT, (&id, msg));
             });
 
             let engine =
                 CloudEngine::new(provider, model, key, &settings.language, params.clone())?
                     .with_error_sink(on_error);
-            let segmenter = build_segmenter(app, kind);
-            let transcriber = Transcriber::new(Box::new(engine), kind);
+            let segmenter = Box::new(wisp_pipeline::FinalOnly::new(build_segmenter(app, kind)));
+            let mut transcriber = Transcriber::new(Box::new(engine), kind);
+            // A separate request cannot provide stable identities across a meeting.
+            if !settings.dual_input || kind == AudioSourceKind::System {
+                transcriber = with_live_speakers(transcriber, settings)?;
+            }
 
             return Ok(Session::spawn_live(
                 segmenter,
@@ -949,6 +960,7 @@ fn spawn_session(
 fn build_live_sink(
     app: &AppHandle,
     dedup: Option<Arc<Mutex<CrossStreamEchoFilter>>>,
+    capture: Arc<meeting::Capture>,
 ) -> wisp_pipeline::EventSink {
     let emitter = app.clone();
     Box::new(move |event| {
@@ -958,11 +970,7 @@ fn build_live_sink(
                 None => true,
             };
             if emit {
-                let _ = emitter.emit(SEGMENT_EVENT, SegmentDto::from(&segment));
-                if matches!(segment.status, SegmentStatus::Final) {
-                    route_assist_final(&emitter, &segment);
-                    retain_live_segment(&emitter, &segment);
-                }
+                capture.deliver(&emitter, &segment);
             }
         }
     })
@@ -981,17 +989,17 @@ fn build_local_transcriber(
     let mut engine = build_engine(descriptor, dir, &settings.language)?;
     engine.configure_streaming(&settings.prompt, settings.accurate);
 
-    let mut transcriber = Transcriber::new(engine, kind);
+    with_live_speakers(Transcriber::new(engine, kind), settings)
+}
 
-    // Live speaker labels via a per-session diarizer. Best-effort — if the model won't load,
-    // transcribe without labels rather than failing the session.
-    if let Some(diarize_dir) = &settings.diarize_dir {
-        match SherpaLiveDiarizer::new(&diarize_dir.join("embedding.onnx")) {
-            Ok(diarizer) => transcriber = transcriber.with_diarizer(Box::new(diarizer)),
-            Err(e) => eprintln!("wisp: live diarizer load failed ({e}); skipping speaker labels"),
-        }
+fn with_live_speakers(
+    mut transcriber: Transcriber,
+    settings: &LiveSettings,
+) -> WispResult<Transcriber> {
+    if let Some(dir) = &settings.diarize_dir {
+        let diarizer = SherpaLiveDiarizer::new(&dir.join("embedding.onnx"))?;
+        transcriber = transcriber.with_diarizer(Box::new(diarizer));
     }
-
     Ok(transcriber)
 }
 
@@ -1029,7 +1037,7 @@ fn spawn_shared_local_session(
         })
         .collect();
 
-    let sink = build_live_sink(app, dedup);
+    let sink = build_live_sink(app, dedup, settings.capture.clone());
 
     Ok(Session::spawn_live_multi(live_streams, transcriber, sink))
 }
@@ -1430,7 +1438,12 @@ fn load_cloud_keys(path: &Path) -> HashMap<String, String> {
 
 /// Persists `keys` to `path` (local app data only). Best-effort — a write failure is logged.
 fn save_cloud_keys(path: &Path, keys: &HashMap<String, String>) {
-    match serde_json::to_string_pretty(keys) {
+    // OpenRouter keys are session-only, including when another provider is updated.
+    let persistent: HashMap<_, _> = keys
+        .iter()
+        .filter(|(id, _)| id.as_str() != "openrouter")
+        .collect();
+    match serde_json::to_string_pretty(&persistent) {
         Ok(json) => {
             if let Err(e) = fs::write(path, json) {
                 eprintln!("wisp: could not persist cloud keys: {e}");
@@ -3235,6 +3248,10 @@ fn echo_canceller() -> Box<dyn EchoCanceller> {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LiveOptions {
+    meeting_id: Option<String>,
+    #[serde(default)]
+    auto_save: bool,
+    meta: Option<MarkdownMetaInput>,
     /// `"cloud"` for a realtime cloud provider; anything else (or absent) uses the on-device model.
     engine: Option<String>,
     cloud_provider: Option<String>,
@@ -3351,18 +3368,33 @@ async fn start_session(app: AppHandle, options: LiveOptions) -> Result<Option<St
 /// connecting the cloud WebSocket — and spawns the capture/transcription session.
 fn start_session_blocking(app: AppHandle, options: LiveOptions) -> Result<Option<String>, String> {
     let state = app.state::<AppState>();
+    let _guard = state
+        .archive
+        .lifecycle
+        .lock()
+        .map_err(|_| "meeting lock poisoned")?;
+    if session_running(state.clone())? {
+        return Err("a session is already running".into());
+    }
+    let previous = state.archive.current()?;
+    let result = start_capture(app.clone(), options);
+    if result.is_err() {
+        // A dual-source start can fail after spawning its first session.
+        if let Some(capture) = state.archive.current()? {
+            if !previous.is_some_and(|old| Arc::ptr_eq(&old, &capture)) {
+                drain_capture(&app, &state)?;
+            }
+        }
+    }
+    result
+}
+
+fn start_capture(app: AppHandle, options: LiveOptions) -> Result<Option<String>, String> {
+    let state = app.state::<AppState>();
     let mut sessions = state
         .sessions
         .lock()
         .map_err(|_| "state lock poisoned".to_owned())?;
-    if !sessions.is_empty() {
-        return Err("a session is already running".to_owned());
-    }
-
-    // Start a fresh meeting transcript for export — drop the previous session's retained finals.
-    if let Ok(mut retained) = state.live_segments.lock() {
-        retained.clear();
-    }
     // Every stream starts unmuted; the Live bar's You/Them chips flip these mid-session.
     state.mic_muted.store(false, Ordering::Relaxed);
     state.system_muted.store(false, Ordering::Relaxed);
@@ -3414,15 +3446,6 @@ fn start_session_blocking(app: AppHandle, options: LiveOptions) -> Result<Option
         .live_accurate
         .lock()
         .map_err(|_| "state lock poisoned".to_owned())?;
-    let settings = LiveSettings {
-        language,
-        denoiser,
-        denoise_dir,
-        diarize_dir,
-        prompt,
-        accurate,
-    };
-
     // Open the audio sources first (these can fail: device missing / no mic permission).
     let mic_device = state
         .mic_device
@@ -3455,6 +3478,17 @@ fn start_session_blocking(app: AppHandle, options: LiveOptions) -> Result<Option
         },
         Some(name) => Some(open_mic_within(Some(name))?),
         None => None,
+    };
+
+    let settings = LiveSettings {
+        capture: state.archive.begin(&app, &options)?,
+        dual_input: mic_source.is_some() && system_source.is_some(),
+        language,
+        denoiser,
+        denoise_dir,
+        diarize_dir,
+        prompt,
+        accurate,
     };
 
     // Tap each processed transcription stream so the realtime assist can hear the same audio (mixed).
@@ -3646,7 +3680,7 @@ fn store_assist_mix(
 /// Stops the live session off the main thread — joining the capture/transcription threads (which can
 /// take a moment to drain) on the UI thread would freeze the app, so run it on a blocking worker.
 #[tauri::command]
-async fn stop_session(app: AppHandle) -> Result<(), String> {
+async fn stop_session(app: AppHandle) -> Result<Option<PathBuf>, String> {
     tauri::async_runtime::spawn_blocking(move || stop_session_blocking(app))
         .await
         .map_err(|e| format!("session stop task failed: {e}"))?
@@ -3669,23 +3703,38 @@ struct LiveTeardown {
 
 /// The blocking body of [`stop_session`]: lift every live resource out of state (instant), then join
 /// its threads under a deadline so Stop can never hang.
-fn stop_session_blocking(app: AppHandle) -> Result<(), String> {
+fn stop_session_blocking(app: AppHandle) -> Result<Option<PathBuf>, String> {
     let state = app.state::<AppState>();
-
-    let teardown = take_live_teardown(&state)?;
-
-    // Join the capture/assist threads off the command, bounded. If a native teardown wedges, detach
-    // it (it self-cleans when the OS resource unblocks) rather than hang Stop — state is already
-    // clear, so the app stays fully usable and a new Start works immediately.
-    match run_within(STOP_TEARDOWN_TIMEOUT, move || teardown_session(teardown)) {
-        Some(result) => result,
-        None => {
-            eprintln!(
-                "wisp: session teardown exceeded {STOP_TEARDOWN_TIMEOUT:?} — detaching (state already cleared)"
-            );
-            Ok(())
-        }
+    let _guard = state
+        .archive
+        .lifecycle
+        .lock()
+        .map_err(|_| "meeting lock poisoned")?;
+    if !session_running(state.clone())? {
+        return Ok(None);
     }
+    drain_capture(&app, &state)
+}
+
+fn drain_capture(app: &AppHandle, state: &AppState) -> Result<Option<PathBuf>, String> {
+    let capture = state.archive.current()?;
+    let teardown = take_live_teardown(state)?;
+    let app = app.clone();
+    // Keep the journal alive in the worker even when Stop times out. A new meeting
+    // gets a different capture, so late finals cannot leak into its feed or files.
+    run_within(STOP_TEARDOWN_TIMEOUT, move || {
+        let stopped = teardown_session(teardown);
+        let Some(capture) = capture else {
+            return stopped.map(|_| None);
+        };
+        let finished = capture.finish(&app.state::<AppState>());
+        // A detached teardown still notifies the original view when the last line arrives.
+        let _ = app.emit_to("main", "meeting://finished", (&capture.id, &finished));
+        let path = finished?;
+        stopped?;
+        Ok(path)
+    })
+    .unwrap_or_else(|| Err("meeting-still-finishing".into()))
 }
 
 /// Lifts the running session's resources out of [`AppState`], leaving it empty — fast and
@@ -3828,14 +3877,6 @@ fn route_assist_final(app: &AppHandle, segment: &TranscriptSegment) {
 
     if let Some(tx) = guard.as_ref() {
         let _ = tx.send(assist_final_text(segment));
-    }
-}
-
-/// Retains one committed live final for export (the meeting transcript), accumulated across both the
-/// mic and system streams. Best-effort: a poisoned lock just drops it from the export, never the feed.
-fn retain_live_segment(app: &AppHandle, segment: &TranscriptSegment) {
-    if let Ok(mut segments) = app.state::<AppState>().live_segments.lock() {
-        segments.push(segment.clone());
     }
 }
 
@@ -4221,7 +4262,9 @@ async fn transcribe_file(
         ),
         None => None,
     };
-    let need_timestamps = options.timestamps || diarize_dir.is_some();
+    let need_timestamps = options.timestamps
+        || diarize_dir.is_some()
+        || matches!(&file_engine, FileEngine::Cloud{provider,model,..} if provider.model(model).is_some_and(|m| m.diarizes));
 
     // Resolve a model-based denoiser's directory up front (the built-in "rnnoise" needs none).
     let denoise_dir = match options.denoiser.as_deref() {
@@ -4456,7 +4499,7 @@ fn gate_clip(app: &AppHandle, audio: &[f32]) -> GatedClip {
 
 /// Note metadata the frontend supplies for a Markdown export — everything the pure formatter can't
 /// derive from the segments. All optional; the document degrades gracefully when fields are absent.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MarkdownMetaInput {
     title: Option<String>,
@@ -4488,18 +4531,20 @@ fn export_transcript(
     dest: String,
     source: Option<String>,
     meta: Option<MarkdownMetaInput>,
+    aliases: Option<wisp_library::journal::Aliases>,
 ) -> Result<(), String> {
     let format =
         ExportFormat::from_name(&format).ok_or_else(|| format!("unknown format: {format}"))?;
 
-    let buffer = match source.as_deref() {
-        Some("live") => &state.live_segments,
-        _ => &state.file_segments,
+    let mut segments = if source.as_deref() == Some("live") {
+        state.archive.transcript()?
+    } else {
+        state
+            .file_segments
+            .lock()
+            .map_err(|_| "state lock poisoned")?
+            .clone()
     };
-    let mut segments = buffer
-        .lock()
-        .map_err(|_| "state lock poisoned".to_owned())?
-        .clone();
     if segments.is_empty() {
         return Err("nothing to export — transcribe or record first".to_owned());
     }
@@ -4509,7 +4554,13 @@ fn export_transcript(
     segments.sort_by_key(|s| s.start);
 
     let content = match format {
-        ExportFormat::Markdown => format_markdown(&segments, &meta.unwrap_or_default().into()),
+        ExportFormat::Markdown => {
+            let meta = meta.unwrap_or_default().into();
+            match aliases {
+                Some(names) => format_markdown_with_aliases(&segments, &meta, &names),
+                None => format_markdown(&segments, &meta),
+            }
+        }
         other => format_transcript(&segments, other),
     };
     fs::write(&dest, content).map_err(|e| format!("write {dest}: {e}"))?;
@@ -4534,14 +4585,15 @@ fn save_note(
     started_at_ms: i64,
     source: Option<String>,
 ) -> Result<(), String> {
-    let buffer = match source.as_deref() {
-        Some("file") => &state.file_segments,
-        _ => &state.live_segments,
+    let mut segments = if source.as_deref() == Some("file") {
+        state
+            .file_segments
+            .lock()
+            .map_err(|_| "state lock poisoned")?
+            .clone()
+    } else {
+        state.archive.transcript()?
     };
-    let mut segments = buffer
-        .lock()
-        .map_err(|_| "state lock poisoned".to_owned())?
-        .clone();
     segments.sort_by_key(|s| s.start);
 
     let mut library = state
@@ -4576,7 +4628,10 @@ fn get_library_note(
         .map_err(|_| "library lock poisoned".to_owned())?
         .get_note(&id)
         .map_err(|e| e.to_string())?
-        .map(|(meeting, segments)| LibraryNoteDetail { meeting, segments });
+        .map(|(meeting, mut segments)| {
+            meeting::normalize_mixed_sources(&mut segments);
+            LibraryNoteDetail { meeting, segments }
+        });
     Ok(detail)
 }
 
@@ -4610,13 +4665,13 @@ fn search_library(
 
 /// Deletes a stored meeting; returns whether it existed.
 #[tauri::command]
-fn delete_library_note(state: State<'_, AppState>, id: String) -> Result<bool, String> {
-    state
-        .library
-        .lock()
-        .map_err(|_| "library lock poisoned".to_owned())?
-        .delete_note(&id)
-        .map_err(|e| e.to_string())
+async fn delete_library_note(app: AppHandle, id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.archive.delete(&state, &id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// One embedding model the Settings picker can offer, with its install / key + active state.
@@ -4970,6 +5025,13 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(dictation::shortcut_plugin())
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                if let Some(captions) = window.get_webview_window("captions") {
+                    let _ = captions.destroy();
+                }
+            }
+        })
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let active_model_path = data_dir.join("active-model");
@@ -5065,7 +5127,7 @@ pub fn run() {
                 file_segments: Mutex::new(Vec::new()),
                 file_cancel: Arc::new(AtomicBool::new(false)),
                 file_busy: Arc::new(AtomicBool::new(false)),
-                live_segments: Mutex::new(Vec::new()),
+                archive: meeting::Archive::new(data_dir.join("meetings")),
                 library: Mutex::new(library),
                 embed_model: Mutex::new(embed_model),
                 embed_model_path,
@@ -5132,6 +5194,13 @@ pub fn run() {
             restart_app,
             microphone_blocked,
             session_running,
+            meeting::meeting_view,
+            meeting::meeting_progress,
+            meeting::retry_meeting,
+            meeting::recover_meetings,
+            meeting::meeting_markdown,
+            meeting::get_speaker_aliases,
+            meeting::set_speaker_aliases,
             set_language,
             set_denoise,
             set_live_diarize,
@@ -5363,6 +5432,26 @@ mod tests {
             "unparsable file → no keys, no panic"
         );
         let _ = fs::remove_file(&garbage);
+    }
+
+    #[test]
+    fn openrouter_key_never_reaches_disk() {
+        let path = temp_path("session-only");
+        save_cloud_keys(
+            &path,
+            &HashMap::from([
+                ("openrouter".into(), "session-secret".into()),
+                ("other".into(), "persistent".into()),
+            ]),
+        );
+        assert_eq!(
+            load_cloud_keys(&path),
+            HashMap::from([("other".into(), "persistent".into())])
+        );
+        assert!(!fs::read_to_string(&path)
+            .unwrap()
+            .contains("session-secret"));
+        let _ = fs::remove_file(path);
     }
 
     #[test]

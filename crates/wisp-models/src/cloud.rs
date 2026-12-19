@@ -8,7 +8,14 @@ use wisp_core::cloud::{CloudAuth, CloudModel, CloudProtocol, CloudProvider, Stre
 
 /// Built-in cloud providers. Each is opt-in and requires the user's API key.
 pub fn cloud_catalog() -> Vec<CloudProvider> {
-    vec![openai(), speechmatics(), groq(), google(), qwen()]
+    vec![
+        openai(),
+        speechmatics(),
+        groq(),
+        google(),
+        qwen(),
+        openrouter(),
+    ]
 }
 
 /// A multilingual cloud model (empty `languages` = auto-detect).
@@ -22,6 +29,86 @@ fn model(id: &str, name: &str, streaming: bool, batch: bool, description: &str) 
         description: description.to_owned(),
         recommended: false,
         diarizes: false,
+    }
+}
+
+fn openrouter() -> CloudProvider {
+    let speakers =
+        "Live after each utterance. File speaker labels require a single WAV upload (up to 25 MB).";
+    let batch = "Live after each utterance. Longer files use windowed uploads.";
+    CloudProvider {
+        id: "openrouter".to_owned(),
+        display_name: "OpenRouter".to_owned(),
+        protocol: CloudProtocol::OpenRouter,
+        base_url: "https://openrouter.ai/api/v1".to_owned(),
+        keys_url: "https://openrouter.ai/settings/keys".to_owned(),
+        auth: CloudAuth::bearer(),
+        streaming: None,
+        models: vec![
+            model(
+                "elevenlabs/scribe-v2",
+                "ElevenLabs Scribe v2",
+                false,
+                true,
+                speakers,
+            )
+            .diarizes()
+            .recommended(),
+            model(
+                "microsoft/mai-transcribe-2.5",
+                "Microsoft MAI Transcribe 2.5",
+                false,
+                true,
+                speakers,
+            )
+            .diarizes(),
+            model(
+                "fish-audio/transcribe-1-pro",
+                "Fish Transcribe 1 Pro",
+                false,
+                true,
+                speakers,
+            )
+            .diarizes(),
+            model(
+                "nvidia/nemotron-3.5-transcribe",
+                "NVIDIA Nemotron 3.5 Transcribe",
+                false,
+                true,
+                speakers,
+            )
+            .diarizes(),
+            model("qwen/qwen3-asr-1.7b", "Qwen3 ASR 1.7B", false, true, batch),
+            model("qwen/qwen3-asr-0.6b", "Qwen3 ASR 0.6B", false, true, batch),
+            model(
+                "qwen/qwen-audio-3.1-asr-flash",
+                "Qwen Audio 3.1 ASR Flash",
+                false,
+                true,
+                batch,
+            ),
+            model(
+                "fish-audio/transcribe-1",
+                "Fish Transcribe 1",
+                false,
+                true,
+                batch,
+            ),
+            model(
+                "openai/whisper-large-v3-turbo",
+                "Whisper Large v3 Turbo",
+                false,
+                true,
+                batch,
+            ),
+            model(
+                "openai/whisper-large-v3",
+                "Whisper Large v3",
+                false,
+                true,
+                batch,
+            ),
+        ],
     }
 }
 
@@ -263,6 +350,37 @@ mod tests {
         assert!(!catalog.is_empty());
         let ids: HashSet<_> = catalog.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids.len(), catalog.len(), "provider ids are unique");
+    }
+
+    #[test]
+    fn openrouter_uses_batch_for_live_and_diarizes_selected_files() {
+        let provider = cloud_catalog()
+            .into_iter()
+            .find(|p| p.id == "openrouter")
+            .unwrap();
+        assert_eq!(provider.base_url, "https://openrouter.ai/api/v1");
+        assert!(provider.streaming.is_none());
+        assert!(provider.models.iter().all(|m| m.batch && !m.streaming));
+        assert!(provider.model("elevenlabs/scribe-v2").unwrap().diarizes);
+        assert!(
+            provider
+                .model("nvidia/nemotron-3.5-transcribe")
+                .unwrap()
+                .diarizes
+        );
+        assert!(
+            provider
+                .model("microsoft/mai-transcribe-2.5")
+                .unwrap()
+                .diarizes
+        );
+        assert!(
+            provider
+                .model("fish-audio/transcribe-1-pro")
+                .unwrap()
+                .diarizes
+        );
+        assert!(!provider.model("qwen/qwen3-asr-1.7b").unwrap().diarizes);
     }
 
     #[test]

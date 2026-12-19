@@ -24,10 +24,10 @@ use wisp_core::error::{Result, WispError};
 use wisp_core::params::{ParamSpec, ParamValues};
 use wisp_core::transcript::{AudioSourceKind, SpeakerId, TranscriptSegment};
 
-/// The OpenAI model that returns diarized (speaker-labelled) segments. File only — realtime
-/// transcription events carry no speaker, so this is the one way to get cloud speaker labels.
+/// The OpenAI model that returns diarized (speaker-labelled) file segments.
 const OPENAI_DIARIZE_MODEL: &str = "gpt-4o-transcribe-diarize";
 
+mod openrouter;
 mod streaming;
 pub use streaming::{
     assist_realtime_param_specs, build_assist_engine, build_realtime_engine, streaming_param_specs,
@@ -128,6 +128,8 @@ pub fn assist_param_specs() -> Vec<ParamSpec> {
 /// back.
 pub struct CloudEngine {
     protocol: CloudProtocol,
+    /// Request a single file with speaker labels on supported OpenRouter models.
+    router_diarizes: bool,
     /// Base URL without a trailing slash, e.g. `https://api.openai.com/v1`.
     base_url: String,
     /// Auth header name + value for header-authed protocols (`Authorization`, `Bearer …`).
@@ -177,6 +179,7 @@ impl CloudEngine {
 
         Ok(Self {
             protocol: provider.protocol,
+            router_diarizes: provider.protocol == CloudProtocol::OpenRouter && model.diarizes,
             base_url: provider.base_url.trim_end_matches('/').to_owned(),
             auth_header: provider.auth.header.clone(),
             auth_value: provider.auth.header_value(api_key),
@@ -213,6 +216,9 @@ impl CloudEngine {
     /// Uploads `audio` and returns the transcript — one segment spanning the clip, or one per speaker
     /// turn for the diarized model.
     fn transcribe_upload(&self, audio: &[f32], sample_rate: u32) -> Result<TranscriptionResult> {
+        if self.protocol == CloudProtocol::OpenRouter {
+            return self.transcribe_openrouter(audio, sample_rate, false);
+        }
         let wav = encode_wav_16bit(audio, sample_rate);
 
         // The diarized OpenAI model returns speaker-labelled segments — parse them directly rather
@@ -366,6 +372,14 @@ impl AsrEngine for CloudEngine {
         sample_rate: u32,
         options: ClipOptions<'_>,
     ) -> Result<TranscriptionResult> {
+        if self.protocol == CloudProtocol::OpenRouter {
+            let result = self.transcribe_openrouter(audio, sample_rate, true)?;
+            if let Some(progress) = options.progress {
+                progress(100);
+            }
+            return Ok(result);
+        }
+
         // The diarize model streams its speaker segments, so the File view gets a moving progress bar.
         // If streaming yields nothing (e.g. the provider emitted no incremental events), fall back to a
         // single batch upload so audio with speech never returns silently empty.
@@ -388,7 +402,7 @@ impl AsrEngine for CloudEngine {
         // The diarized model must see the whole file in one upload so its speaker labels stay
         // consistent — windowing would diarize each chunk independently. Reporting here stops the app
         // from windowing the clip (it forwards the whole file to one `transcribe_clip` call instead).
-        self.protocol == CloudProtocol::OpenAi && self.model == OPENAI_DIARIZE_MODEL
+        self.is_diarize() || self.router_diarizes
     }
 }
 
@@ -435,6 +449,39 @@ fn build_multipart(
     params: &ParamValues,
     stream: bool,
 ) -> (String, Vec<u8>) {
+    let mut fields = Vec::new();
+    let prompt = params.text("prompt", "");
+    if !prompt.trim().is_empty() {
+        fields.push(("prompt", prompt.trim()));
+    }
+    let temperature = params.float("temperature", 0.0);
+    let value;
+    if temperature > 0.0 {
+        value = temperature.to_string();
+        fields.push(("temperature", value.as_str()));
+    }
+
+    if model == OPENAI_DIARIZE_MODEL {
+        fields.push(("response_format", "diarized_json"));
+        // The diarize model requires a chunking strategy for inputs over 30 s.
+        fields.push(("chunking_strategy", "auto"));
+    } else {
+        fields.push(("response_format", "json"));
+    }
+    if stream {
+        fields.push(("stream", "true"));
+    }
+
+    multipart_with_fields(wav, model, language, &fields)
+}
+
+/// Shared WAV envelope for OpenAI-compatible transcription endpoints.
+fn multipart_with_fields(
+    wav: &[u8],
+    model: &str,
+    language: &str,
+    fields: &[(&str, &str)],
+) -> (String, Vec<u8>) {
     // A fixed boundary is safe here: it is far longer and more specific than anything that occurs in
     // 16-bit PCM audio or the short text fields.
     const BOUNDARY: &str = "----wispMultipartBoundaryqZ3xK9pLrT8vB2";
@@ -445,39 +492,8 @@ fn build_multipart(
         append_field(&mut body, BOUNDARY, "language", language);
     }
 
-    // A biasing prompt (names/jargon) steers the spelling; OpenAI accepts it on every transcription
-    // model. Sent only when set, so the default body is unchanged.
-    let prompt = params.text("prompt", "");
-    if !prompt.trim().is_empty() {
-        append_field(&mut body, BOUNDARY, "prompt", prompt.trim());
-    }
-
-    // Temperature is 0 by default (most faithful); send it only when the user raised it.
-    let temperature = params.float("temperature", 0.0);
-    if temperature > 0.0 {
-        append_field(&mut body, BOUNDARY, "temperature", &temperature.to_string());
-    }
-
-    // The diarized model needs `diarized_json` to return per-speaker segments; everyone else gets the
-    // plain `{ "text": … }`.
-    let response_format = if model == OPENAI_DIARIZE_MODEL {
-        "diarized_json"
-    } else {
-        "json"
-    };
-    append_field(&mut body, BOUNDARY, "response_format", response_format);
-
-    // The diarize model requires an explicit chunking strategy for inputs over 30 s; `auto` lets the
-    // server normalize loudness and pick VAD boundaries. The plain transcribers reject this field, so
-    // send it only for diarize.
-    if model == OPENAI_DIARIZE_MODEL {
-        append_field(&mut body, BOUNDARY, "chunking_strategy", "auto");
-    }
-
-    // Streaming turns the one opaque upload into a feed of segment events, so the caller can report
-    // real progress. Ignored by `whisper-1`; harmless on the models we never stream.
-    if stream {
-        append_field(&mut body, BOUNDARY, "stream", "true");
+    for (name, value) in fields {
+        append_field(&mut body, BOUNDARY, name, value);
     }
 
     body.extend_from_slice(
@@ -1076,6 +1092,79 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn openrouter_scopes_speaker_metadata_to_whole_files() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut p = provider();
+        p.id = "openrouter".into();
+        p.protocol = CloudProtocol::OpenRouter;
+        p.base_url = format!("http://{}/api/v1/", server.local_addr().unwrap());
+        p.streaming = None;
+        p.models[0].id = "elevenlabs/scribe-v2".into();
+        p.models[0].streaming = false;
+        p.models[0].diarizes = true;
+        let mut engine =
+            CloudEngine::new(&p, &p.models[0].id, "test", "", ParamValues::new()).unwrap();
+        assert!(engine.reports_clip_progress(), "must bypass file windowing");
+
+        let mock = std::thread::spawn(move || {
+            for file in [true, false] {
+                let (mut stream, _) = server.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut headers = String::new();
+                while reader.read_line(&mut headers).unwrap() > 0 && !headers.ends_with("\r\n\r\n")
+                {
+                }
+                let headers = headers.to_lowercase();
+                assert!(headers.starts_with("post /api/v1/audio/transcriptions "));
+                assert!(headers.contains("authorization: bearer test"));
+                let length = headers
+                    .lines()
+                    .find_map(|h| h.strip_prefix("content-length: "))
+                    .unwrap();
+                let mut body = vec![0; length.parse().unwrap()];
+                reader.read_exact(&mut body).unwrap();
+                let body = String::from_utf8_lossy(&body);
+                assert!(body.contains("elevenlabs/scribe-v2"));
+                assert!(body.contains("RIFF"));
+                assert_eq!(body.contains("verbose_json"), file);
+                assert_eq!(body.contains("diarize"), file);
+                let response =
+                    r#"{"text":"Hello","words":[{"word":"Hello","start":0,"end":1,"speaker":8}]}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let audio = vec![0.0; 16000];
+        let result = engine
+            .transcribe_clip(&audio, 16000, ClipOptions::new(true, false, ""))
+            .unwrap();
+        assert_eq!(result.segments[0].speaker, Some(SpeakerId(0)));
+        let live = engine.transcribe(&audio, 16000).unwrap();
+        assert_eq!(live.segments[0].text, "Hello");
+        assert_eq!(live.segments[0].speaker, None);
+        mock.join().unwrap();
+
+        p.models[0].id = "vendor/custom:free".into();
+        p.models[0].diarizes = false;
+        let custom = CloudEngine::new(&p, &p.models[0].id, "test", "", ParamValues::new()).unwrap();
+        assert!(
+            !custom.reports_clip_progress(),
+            "plain models may be windowed"
+        );
     }
 
     #[test]

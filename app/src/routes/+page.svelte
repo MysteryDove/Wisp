@@ -11,6 +11,10 @@
   import ParamsPanel from "$lib/ParamsPanel.svelte";
   import AiNotes from "$lib/AiNotes.svelte";
   import Settings from "$lib/Settings.svelte";
+  import { openPath } from "@tauri-apps/plugin-opener";
+  import CaptionOverlay from "$lib/CaptionOverlay.svelte";
+  import SpeakerNames from "$lib/SpeakerNames.svelte";
+  import { speakerName, editableSpeaker, type SpeakerAliases } from "$lib/speakers";
   import Library from "$lib/Library.svelte";
   import { i18n, LOCALES } from "$lib/i18n.svelte";
   import {
@@ -110,7 +114,8 @@
   let systemDevice = $state("");
   let language = $state("");
   let liveDenoiser = $state<string | null>(null);
-  let liveDiarize = $state(false);
+  let liveDiarize = $state(localStorage.getItem("wisp.liveSpeakers") === "true");
+  $effect(() => localStorage.setItem("wisp.liveSpeakers", String(liveDiarize)));
   let liveAccurate = $state(false);
   let livePrompt = $state("");
   let systemAudioId = $state("");
@@ -582,14 +587,6 @@
     }
   }
 
-  async function applyLiveDiarize() {
-    try {
-      await invoke("set_live_diarize", { model: liveDiarize ? diarizeId : null });
-    } catch (e) {
-      error = String(e);
-    }
-  }
-
   async function applyLiveDecode() {
     try {
       await invoke("set_live_decode", { prompt: livePrompt.trim(), accurate: liveAccurate });
@@ -605,10 +602,10 @@
   }
 
   // Who a live row's audio came from, in meeting terms: your mic is "You", system audio is "Them".
-  // The per-speaker number (when "Identify speakers" is on) is shown separately, tinted, beside it.
+  // The speaker label is shown separately when available.
   function whoLabel(source: string): string {
-    if (source === "Microphone") return "You";
-    if (source === "System") return "Them";
+    if (source === "Microphone") return i18n.t.library.you;
+    if (source === "System") return i18n.t.library.them;
     return sourceLabel(source);
   }
 
@@ -702,11 +699,9 @@
 
   async function ensureListener() {
     if (unlisten) return;
-    unlisten = await listen<Segment>("transcript://segment", (event) => {
-      // The moment Stop is pressed (or after it lands), ignore any further emissions so a session that
-      // is tearing down — slowly, if a native handle wedged — can't keep adding rows. The already-shown
-      // transcript stays for export; it just stops growing.
-      if (!running || stopping) return;
+    unlisten = await listen<Segment & { meetingId: string }>("transcript://segment", (event) => {
+      // Accept finals while Stop drains the pipeline. Ignore a retired cloud session.
+      if ((!starting && !running) || event.payload.meetingId !== runId) return;
       // Upsert by (source, id): a provisional partial creates a row, later partials of the same
       // utterance update it in place, and the final replaces it (dropping the .partial styling).
       const incoming = event.payload;
@@ -719,11 +714,27 @@
         segments = next;
       }
     });
+    saveErrorUnlisten = await listen<[string, string]>("meeting://error", ({ payload: [id, detail] }) => {
+      if (id === runId) saveError = detail;
+    });
     // A cloud-streaming error (bad key/model, server error, dropped connection) — surface it as a
     // notice rather than failing silently.
-    liveErrorUnlisten = await listen<string>("live://error", (event) => {
-      liveNotice = i18n.t.error.cloudError(String(event.payload));
+    liveErrorUnlisten = await listen<[string, string]>("live://error", ({ payload: [id, detail] }) => {
+      if (id === runId) liveNotice = i18n.t.error.cloudError(detail);
     });
+    finishUnlisten = await listen<[string, { Ok: string | null } | { Err: string }]>(
+      "meeting://finished",
+      ({ payload: [id, result] }) => {
+        if (id !== runId) return;
+        finished = true;
+        if ("Err" in result) saveError = result.Err;
+        else markdownPath = result.Ok ?? "";
+        if (waitingForFinal) {
+          waitingForFinal = false;
+          void reloadFinals();
+        }
+      },
+    );
   }
 
   async function ensureProgressListener() {
@@ -741,28 +752,90 @@
     );
   }
 
-  // Reflect the backend's real session state. The frontend can reload (e.g. dev HMR) while a
-  // session keeps running, which would otherwise leave `running` stale and the UI out of sync.
-  async function syncRunning() {
-    try {
-      if (await invoke<boolean>("session_running")) {
-        await ensureListener();
-        running = true;
+  type MeetingView = { id: string; saved: boolean; segments: Segment[] };
+  let runId = $state("");
+  let meetingId = $state("");
+  let aliases = $state<SpeakerAliases>({});
+  let markdownPath = $state("");
+  let recovery = $state("");
+  let saveError = $state("");
+  let saveErrorUnlisten: UnlistenFn | undefined;
+  let finishUnlisten: UnlistenFn | undefined;
+  let finished = false;
+  let waitingForFinal = $state(false);
+  let speakerEditor = $state<SpeakerNames>();
+  let liveMeta = $state<ReturnType<typeof meetingMeta>>();
+  let progress = $state<{ endMs: number; pending: number } | null>(null);
+  let retrying = $state(false);
+
+  $effect(() => {
+    const id = meetingId;
+    if (!running || !id) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      try {
+        const next = await invoke<typeof progress>("meeting_progress", { meetingId: id });
+        if (active && next) progress = next;
+      } catch (e) {
+        if (active) saveError = String(e);
       }
-    } catch {
-      // best-effort; ignore
+      if (active) timer = setTimeout(poll, 750);
+    }
+    void poll();
+    return () => { active = false; clearTimeout(timer); };
+  });
+
+  async function retrySave() {
+    const id = meetingId;
+    retrying = true;
+    try {
+      const path = await invoke<string>("retry_meeting", { meetingId: id });
+      if (id === meetingId) {
+        markdownPath = path;
+        saveError = "";
+        error = "";
+      }
+    } catch (e) {
+      if (id === meetingId) saveError = String(e);
+    } finally {
+      retrying = false;
     }
   }
 
-  // Auto-save the finished live meeting into the Library. The id + start time are stamped at session
-  // start (so re-saving replaces the same entry); auto-save defaults on — a toggle lands with the
-  // Storage settings.
+  async function recoverMeetings() {
+    try {
+      const report = await invoke<{ recovered: number; damaged: number; errors: string[] }>("recover_meetings");
+      if (report.recovered || report.errors.length) {
+        recovery = [i18n.t.library.recovered(report.recovered, report.damaged), ...report.errors].join(" · ");
+      }
+    } catch (e) {
+      recovery = String(e);
+    }
+  }
+
+  async function syncRunning() {
+    try {
+      if (!(await invoke<boolean>("session_running"))) return;
+      await ensureListener();
+      const view = await invoke<MeetingView | null>("meeting_view");
+      if (!view) return;
+      runId = view.id;
+      meetingId = view.saved ? view.id : "";
+      segments = view.segments;
+      running = true;
+      if (view.saved) aliases = await invoke<SpeakerAliases>("get_speaker_aliases", { meetingId });
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  // Capture the preference once at Start so changing Settings mid-meeting cannot
+  // unintentionally create or abandon a journal.
   let autoSave = $state(localStorage.getItem("wisp.autoSaveMeetings") !== "false");
   $effect(() => {
     localStorage.setItem("wisp.autoSaveMeetings", String(autoSave));
   });
-  let meetingId = $state("");
-  let meetingStartedAt = $state(0);
 
   async function start() {
     error = "";
@@ -772,7 +845,8 @@
         error = i18n.t.error.pickCloudModel;
         return;
       }
-    } else if (liveDiarize && !diarizeChosen?.installed) {
+    }
+    if (useLiveSpeakers && !diarizeChosen?.installed) {
       error = i18n.t.error.downloadSpeakerModel;
       return;
     }
@@ -780,6 +854,14 @@
     // per session, so a lingering previous transcript would collide by (source, id) and interleave two
     // different time bases. Clear it here (export the old one first if you need it).
     segments = [];
+    runId = crypto.randomUUID();
+    meetingId = autoSave ? runId : "";
+    aliases = {};
+    markdownPath = "";
+    saveError = "";
+    waitingForFinal = false;
+    progress = null;
+    finished = false;
     starting = true;
     slowStart = false;
     const slowTimer = setTimeout(() => (slowStart = true), 4000);
@@ -791,12 +873,16 @@
       await applyLanguage();
       if (liveEngine === "local") {
         await applyDenoise();
-        await applyLiveDiarize();
         await applyLiveDecode();
       }
+      await invoke("set_live_diarize", { model: useLiveSpeakers ? diarizeId : null });
       await ensureListener();
+      liveMeta = meetingMeta(i18n.t.library.newNoteTitle(new Date().toLocaleString()), liveRunningLabel);
       const notice = await invoke<string | null>("start_session", {
         options: {
+          meetingId: runId,
+          autoSave: !!meetingId,
+          meta: liveMeta,
           engine: liveEngine,
           cloudProvider: liveEngine === "cloud" ? liveCloudProvider : null,
           cloudModel: liveEngine === "cloud" ? liveCloudModel : null,
@@ -807,11 +893,8 @@
           assist: true,
         },
       });
-      liveNotice = notice ?? "";
+      if (notice) liveNotice = notice;
       running = true;
-      // A new live session is a new library entry; stamp its id + start now (a re-save replaces it).
-      meetingId = crypto.randomUUID();
-      meetingStartedAt = Date.now();
       // Both streams start unmuted; the live You/Them chips flip these mid-session.
       liveMicMuted = false;
       liveSystemMuted = false;
@@ -831,33 +914,28 @@
     }
   }
 
+  async function reloadFinals() {
+    // A final may still be in the webview event queue when the worker finishes.
+    const id = runId;
+    try {
+      const view = await invoke<MeetingView | null>("meeting_view");
+      if (id === runId && view?.id === id) segments = view.segments;
+    } catch (e) {
+      if (id === runId) error = String(e);
+    }
+  }
+
   async function stop() {
     stopping = true;
     try {
-      await invoke("stop_session");
+      markdownPath = (await invoke<string | null>("stop_session")) ?? "";
     } catch (e) {
-      error = String(e);
+      if (String(e) === "meeting-still-finishing") waitingForFinal = !finished;
+      else error = String(e);
     } finally {
+      running = false;
+      await reloadFinals();
       stopping = false;
-    }
-    running = false;
-    liveNotice = "";
-
-    if (autoSave && segments.length > 0 && meetingId) {
-      // Persist the finished meeting to the Library. A failed save must not surface as a session
-      // error — the transcript is still in memory and can be exported by hand.
-      try {
-        await invoke("save_note", {
-          id: meetingId,
-          meta: meetingMeta(
-            i18n.t.library.newNoteTitle(new Date(meetingStartedAt).toLocaleString()),
-          ),
-          startedAtMs: meetingStartedAt,
-          source: "live",
-        });
-      } catch (e) {
-        console.error("auto-save meeting failed", e);
-      }
     }
   }
 
@@ -942,16 +1020,21 @@
   // Speaker diarization (who-said-what), opt-in. The models load and download on demand.
   let diarizeModels = $state<ModelInfo[]>([]);
   let diarizeOn = $state(false);
-  let diarizeId = $state("");
+  let diarizeId = $state(localStorage.getItem("wisp.speakerModel") ?? "");
   const diarizeChosen = $derived(diarizeModels.find((m) => m.id === diarizeId));
   $effect(() => {
-    if (!diarizeId && diarizeModels.length) diarizeId = diarizeModels[0].id;
+    if (diarizeModels.length && !diarizeChosen) diarizeId = diarizeModels.find((m) => m.installed)?.id ?? diarizeModels[0].id;
+    if (diarizeId) localStorage.setItem("wisp.speakerModel", diarizeId);
   });
 
   // Engine choice per mode: the active on-device model, or a cloud provider/model. The provider
 
   const liveProv = $derived(cloudProvider(liveCloudProvider));
   const liveMod = $derived(liveProv?.models.find((m) => m.id === liveCloudModel));
+  const supportsLiveSpeakers = $derived(liveEngine === "cloud"
+    ? !!liveMod?.batch && !liveMod.streaming
+    : !["StreamingTransducer", "AppleSpeech"].includes(models.find((m) => m.id === liveModelId)?.family ?? ""));
+  const useLiveSpeakers = $derived(supportsLiveSpeakers && liveDiarize);
   const liveCloudReady = $derived(cloudReady(liveCloudProvider, liveCloudModel, "streaming"));
   // The running header's model label: the cloud provider/model in cloud mode, else the on-device one.
   const liveRunningLabel = $derived(
@@ -978,13 +1061,8 @@
   const TRANSCRIPT_MIN = 360;
   let assistWidth = $state(Math.max(ASSIST_MIN, Number(localStorage.getItem("wisp.assistWidth")) || 440));
   // The transcript handed to the AI assist (not the on-screen one) — formatted conversationally so the
-  // model reasons about turns: mic = "Me", system = "Them", plus the live diarizer's speaker number on
-  // the meeting side (where multiple remote participants matter; mic is always you).
-  const assistWho = (s: Segment): string => {
-    if (s.source === "Microphone") return "Me";
-    if (s.source === "System") return s.speaker !== null ? `Them (Speaker ${s.speaker + 1})` : "Them";
-    return sourceLabel(s.source);
-  };
+  // model reasons about turns using the same labels and aliases as the live view.
+  const assistWho = (s: Segment) => speakerName(s, aliases) || sourceLabel(s.source);
   const liveTranscriptText = $derived(
     segments
       .filter((s) => s.isFinal)
@@ -1178,7 +1256,7 @@
       fileEngine === "cloud"
         ? `${fileProv?.name ?? "Cloud"} · ${fileMod?.name ?? fileCloudModel}`
         : (chosenModel?.name ?? "On-device model");
-    fileHasTimestamps = fileTimestamps;
+    fileHasTimestamps = fileTimestamps || fileModelSelfDiarizes;
     fileTranscribing = true;
     try {
       if (fileEngine === "local") await ensureActiveModel();
@@ -1251,12 +1329,12 @@
   // Meeting metadata for a Markdown export — the bits the Rust formatter can't derive from the
   // transcript (date, model, language). The backend appends nothing; the serializer derives duration +
   // participants from the segments themselves.
-  function meetingMeta(title: string) {
+  function meetingMeta(title: string, engine = activeModel?.name) {
     return {
       title,
-      date: new Date().toISOString().slice(0, 10),
-      engine: activeModel?.name,
-      language: language || undefined,
+      date: new Date().toLocaleDateString("sv-SE"),
+      engine,
+      language: language || "auto",
     };
   }
 
@@ -1270,7 +1348,10 @@
       });
       if (typeof dest !== "string") return;
       const args: Record<string, unknown> = { format, dest, source };
-      if (format === "md") args.meta = meetingMeta(title);
+      if (format === "md") {
+        args.meta = source === "live" ? liveMeta ?? meetingMeta(title, liveRunningLabel) : meetingMeta(title, fileEngine === "cloud" ? fileCloudModel : undefined);
+        if (source === "live") args.aliases = aliases;
+      }
       await invoke("export_transcript", args);
     } catch (e) {
       error = String(e);
@@ -1363,6 +1444,7 @@
     ensureProgressListener();
     ensureFileListeners();
     syncRunning();
+    recoverMeetings();
     // The packaged Windows test waits for this native title marker before it accepts startup. Two
     // animation frames prove Svelte mounted and WebView2 completed a real paint; a white/hung
     // renderer never reaches the command. Outside that opt-in test the backend leaves the title
@@ -1385,6 +1467,8 @@
   onDestroy(() => {
     unlisten?.();
     liveErrorUnlisten?.();
+    saveErrorUnlisten?.();
+    finishUnlisten?.();
     progressUnlisten?.();
     fileListeners.forEach((u) => u());
     dropUnlisten?.();
@@ -1569,6 +1653,9 @@
       {/if}
     </div>
 
+    <CaptionOverlay vertical {segments} {running}
+      label={(s) => speakerName(s, aliases, i18n.t.library.you, i18n.t.library.them)} />
+
     <button
       class="rail-item"
       onclick={() => (cloudState.endpointsOpen = true)}
@@ -1714,6 +1801,7 @@
                   {#each recommendedCloud as { provider: p, model: m } (p.id + ":" + m.id)}
                     <button
                       class="picker-opt"
+                      title={m.description}
                       class:sel={cloudSelected(p.id, m.id)}
                       onclick={() => chooseCloud(p.id, m.id)}
                     >
@@ -1730,6 +1818,7 @@
                   {#each runnableCloudModels(pickerCatProvider) as m (m.id)}
                     <button
                       class="picker-opt"
+                      title={m.description}
                       class:sel={cloudSelected(pickerCatProvider.id, m.id)}
                       onclick={() => chooseCloud(pickerCatProvider.id, m.id)}
                     >
@@ -1842,6 +1931,24 @@
         </span>
       </div>
 
+      {#if recovery}
+        <div class="live-notice" role="status">
+          <span>{recovery}</span>
+          <button class="link-btn" onclick={() => { mode = "library"; recovery = ""; }}>{i18n.t.nav.library}</button>
+          <button class="live-notice-x" aria-label={i18n.t.common.dismiss} onclick={() => (recovery = "")}>×</button>
+        </div>
+      {/if}
+      {#if waitingForFinal}
+        <div class="live-notice" role="status">{i18n.t.library.finishing}</div>
+      {/if}
+      {#if saveError}
+        <div class="live-notice" role="alert">
+          <span>{i18n.t.library.failed} {saveError}</span>
+          {#if !running && !stopping && meetingId}
+            <button class="link-btn" onclick={retrySave} disabled={retrying}>{i18n.t.library.retrySave}</button>
+          {/if}
+        </div>
+      {/if}
       {#if liveNotice}
         <div class="live-notice" role="status">
           <span>{liveNotice}</span>
@@ -1937,7 +2044,7 @@
           {#if !liveCloudReady}
             <div class="notice">
               <span class="notice-text">
-                <strong>{i18n.t.notice.addKeyLead(liveProv?.name ?? "provider")}</strong> {i18n.t.notice.addKeyBody}
+                <strong>{i18n.t.notice.addKeyLead(liveProv?.name ?? "provider")}</strong> {liveCloudProvider === "openrouter" ? i18n.t.library.routerSession : i18n.t.notice.addKeyBody}
               </span>
               <span class="notice-actions">
                 <button class="btn outline sm" onclick={openEndpointsModal}>{i18n.t.notice.apiKeys}</button>
@@ -1987,7 +2094,23 @@
         <div class="transcript-pane">
           <div class="pane-head">
             <span class="pane-title">{i18n.t.common.transcript}</span>
-            <span class="pane-actions">
+            <div class="pane-actions">
+              {#if running && !saveError}
+                <span class="archive-status">
+                  {#if !meetingId}{i18n.t.library.temporary}
+                  {:else if stopping}{i18n.t.library.flushing}
+                  {:else if progress?.endMs}{i18n.t.library.savedAt(fmtTime(progress.endMs))}
+                  {:else}{i18n.t.library.saving}{/if}
+                  {#if progress?.pending} · {i18n.t.library.queued(progress.pending)}{/if}
+                </span>
+              {:else if !running && !segments.length && !markdownPath}
+                <span class="archive-status">{autoSave ? i18n.t.library.enabled : i18n.t.library.temporary}</span>
+              {:else if markdownPath}
+                <button class="pane-clear" title={markdownPath} onclick={() => openPath(markdownPath).catch((e) => (error = String(e)))}>
+                  {i18n.t.library.openMarkdown}
+                </button>
+              {/if}
+              <SpeakerNames bind:this={speakerEditor} {meetingId} {segments} bind:aliases />
               {#if running || liveSegments.length}
                 <button
                   class="assist-launch"
@@ -1998,7 +2121,7 @@
                   <span class="spark">✦</span> Assist
                 </button>
               {/if}
-            </span>
+            </div>
           </div>
           <ul class="feed" bind:this={transcriptEl} onscroll={onTranscriptScroll}>
         {#each liveSegments as seg (seg.source + "-" + seg.id)}
@@ -2009,9 +2132,11 @@
             </span>
             <span class="body">
               <span class="text"
-                >{#if seg.speaker !== null}<span
-                    class="speaker"
-                    style="--spk: {speakerColor(seg.speaker)}">{speakerLabel(seg.speaker)}</span
+                >{#if editableSpeaker(seg)}<button
+                    class="speaker speaker-edit"
+                    title={i18n.t.library.speakerNames}
+                    onclick={() => speakerEditor?.edit(seg.speaker)}
+                    style="--spk: {speakerColor(seg.speaker)}">{speakerName(seg, aliases)}</button
                   >{/if}{seg.text}</span>
               {#if seg.auxText}<span class="aux-text">{seg.auxText}</span>{/if}
             </span>
@@ -2095,7 +2220,7 @@
               class="transport-btn start"
               class:loading={starting}
               onclick={start}
-              disabled={starting ||
+              disabled={starting || stopping ||
                 (liveEngine === "cloud" ? !liveCloudReady : !canStart) ||
                 downloading !== null}
               title={downloading !== null
@@ -2136,9 +2261,9 @@
           <circle cx="9.5" cy="5" r="1.6" />
           <circle cx="6" cy="11" r="1.6" />
         </svg>
-        {liveEngine === "cloud" ? i18n.t.live.advancedCloud : i18n.t.live.advanced}
+        {liveEngine === "cloud" && !supportsLiveSpeakers ? i18n.t.live.advancedCloud : i18n.t.live.advanced}
       </button>
-      <Modal bind:open={liveAdvancedOpen} title={liveEngine === "cloud" ? i18n.t.advanced.audioTitle : i18n.t.advanced.title}>
+      <Modal bind:open={liveAdvancedOpen} title={liveEngine === "cloud" && !supportsLiveSpeakers ? i18n.t.advanced.audioTitle : i18n.t.advanced.title}>
           <section class="modal-section">
             <span class="section-title">{i18n.t.advanced.audio}</span>
             <label class="source-row">
@@ -2185,7 +2310,7 @@
             </p>
           </section>
 
-          {#if liveEngine !== "cloud"}
+          {#if liveEngine !== "cloud" || liveCloudProvider === "openrouter"}
             <section class="modal-section">
               <span class="section-title">{i18n.t.advanced.transcription}</span>
               <label class="source-row">
@@ -2199,6 +2324,7 @@
                   <option value="ko">{i18n.t.advanced.korean}</option>
                 </select>
               </label>
+              {#if liveEngine !== "cloud"}
               <div class="source-row">
                 <span class="source-name">{i18n.t.advanced.mode}</span>
                 <div class="seg">
@@ -2229,14 +2355,15 @@
                 />
               </div>
               <p class="opt-hint">{i18n.t.advanced.transcriptionHint}</p>
+              {/if}
             </section>
           {/if}
 
-          {#if liveEngine !== "cloud"}
+          {#if supportsLiveSpeakers}
           <section class="modal-section">
             <span class="section-title">{i18n.t.advanced.speakers}</span>
             <label class="opt-toggle">
-              <input type="checkbox" bind:checked={liveDiarize} onchange={applyLiveDiarize} />
+              <input type="checkbox" bind:checked={liveDiarize} />
               <span>{i18n.t.advanced.identifySpeakers}</span>
             </label>
             {#if liveDiarize}
@@ -2248,7 +2375,6 @@
                       class:active={diarizeId === m.id}
                       onclick={() => {
                         diarizeId = m.id;
-                        applyLiveDiarize();
                       }}>{diarizeShortName(m)}</button
                     >
                   {/each}
@@ -2266,7 +2392,7 @@
                 </button>
               {/if}
             {/if}
-            <p class="opt-hint">{i18n.t.advanced.speakersHint}</p>
+            <p class="opt-hint">{i18n.t.library.liveSpeakerHelp}</p>
           </section>
           {/if}
       </Modal>
@@ -2382,7 +2508,7 @@
         {#if fileEngine === "cloud"}
           <div class="cloud-key-row">
             {#if fileProv?.keySet}
-              <span class="key-ok">{i18n.t.fileResult.keySaved(fileProv.name)}</span>
+              <span class="key-ok">{fileProv.id === "openrouter" ? i18n.t.library.routerSession : i18n.t.fileResult.keySaved(fileProv.name)}</span>
               <button class="link-btn" onclick={openEndpointsModal}>{i18n.t.fileResult.manageKeys}</button>
             {:else}
               <span class="key-missing">{i18n.t.fileResult.needsKey(fileProv?.name ?? "This provider")}</span>
@@ -2391,6 +2517,9 @@
           </div>
         {/if}
 
+        {#if fileEngine === "cloud" && fileCloudProvider === "openrouter" && fileModelSelfDiarizes}
+          <p class="cloud-live-note">{i18n.t.library.routerLimit}</p>
+        {/if}
         {#if fileEngine === "cloud" && fileParamSpecs.length}
           <button class="params-trigger file-params-trigger" onclick={() => (fileParamsOpen = true)}>
             <span class="params-ico" aria-hidden="true"></span>{i18n.t.notice.advancedParams}
@@ -2607,7 +2736,17 @@
   </div>
 
   {#if mode === "library"}
-    <Library />
+    <Library
+      onaliases={(id, updated) => { if (id === meetingId) aliases = updated; }}
+      ondelete={(id) => {
+        if (id === meetingId) {
+          meetingId = "";
+          aliases = {};
+          markdownPath = "";
+          segments = [];
+        }
+      }}
+    />
   {/if}
 </main>
 
@@ -4176,7 +4315,12 @@
   }
 
   /* Export (collapsed menu) + Clear, then a divider before Assist — right side of the transcript header. */
+  .archive-status { font-size: 11px; color: var(--muted); }
+  .speaker-edit { font-family: inherit; cursor: pointer; border: 0; }
+  .speaker-edit:hover { text-decoration: underline; }
   .pane-actions {
+    flex-wrap: wrap;
+    justify-content: flex-end;
     display: flex;
     align-items: center;
     gap: 8px;

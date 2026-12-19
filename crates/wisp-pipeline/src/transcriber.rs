@@ -24,6 +24,7 @@ pub struct Transcriber {
     source_kind: AudioSourceKind,
     next_id: u64,
     diarizer: Option<Box<dyn Diarizer>>,
+    skip_mic_diarization: bool,
     /// Recent finalized text, fed back to the engine as a biasing prompt so names/terms stay
     /// consistent across a live session (see [`transcribe_utterance`](Self::transcribe_utterance)).
     context: String,
@@ -44,6 +45,7 @@ impl Transcriber {
             source_kind,
             next_id: 0,
             diarizer: None,
+            skip_mic_diarization: false,
             context: String::new(),
             context_enabled: rolling_context_enabled(),
         }
@@ -53,6 +55,11 @@ impl Transcriber {
     pub fn with_diarizer(mut self, diarizer: Box<dyn Diarizer>) -> Self {
         self.diarizer = Some(diarizer);
         self
+    }
+
+    /// Keep live mic speech out of a shared meeting's remote speaker clusters.
+    pub(crate) fn skip_mic_diarization(&mut self) {
+        self.skip_mic_diarization = true;
     }
 
     /// Overrides the [`ROLLING_CONTEXT_ENV`](Self::ROLLING_CONTEXT_ENV)-derived default, mainly for
@@ -139,7 +146,8 @@ impl Transcriber {
         segment.end += utterance.start;
 
         if status == SegmentStatus::Final {
-            if let Some(diarizer) = &mut self.diarizer {
+            let skip = self.skip_mic_diarization && kind == AudioSourceKind::Microphone;
+            if let Some(diarizer) = self.diarizer.as_mut().filter(|_| !skip) {
                 if let Ok(speaker) = diarizer.identify(&utterance.audio, TARGET_SAMPLE_RATE) {
                     segment.speaker = Some(speaker);
                 }

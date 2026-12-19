@@ -52,6 +52,34 @@ pub trait Segmenter: Send {
     }
 }
 
+/// Hides in-progress audio from batch engines to avoid repeated uploads of the same speech.
+/// Uses the default [`Segmenter::partial`] so the inner segmenter never needs to copy a preview.
+pub struct FinalOnly {
+    inner: Box<dyn Segmenter>,
+}
+
+impl FinalOnly {
+    /// Keeps the wrapped segmenter's utterance boundaries and end-of-stream handling.
+    pub fn new(inner: Box<dyn Segmenter>) -> Self {
+        Self { inner }
+    }
+}
+
+impl Segmenter for FinalOnly {
+    fn push(
+        &mut self,
+        mono: &[f32],
+        timestamp: Duration,
+        frame_duration: Duration,
+    ) -> Vec<Utterance> {
+        self.inner.push(mono, timestamp, frame_duration)
+    }
+
+    fn flush(&mut self) -> Vec<Utterance> {
+        self.inner.flush()
+    }
+}
+
 /// Energy-gate segmenter: accumulates speech frames into an utterance, splitting on trailing
 /// silence. Simple and dependency-free; the cross-platform fallback when no neural VAD is loaded.
 pub struct EnergySegmenter {
@@ -137,6 +165,24 @@ mod tests {
     /// 100 ms of silence at `t_ms`.
     fn silence(t_ms: u64) -> (Vec<f32>, Duration) {
         (vec![0.0; 1_600], Duration::from_millis(t_ms))
+    }
+
+    #[test]
+    fn final_only_preserves_utterances_from_push_and_flush() {
+        let mut seg = FinalOnly::new(Box::new(segmenter()));
+        let (audio, start) = speech(100);
+        assert!(seg.push(&audio, start, FRAME).is_empty());
+        let (quiet, timestamp) = silence(200);
+        assert!(seg.push(&quiet, timestamp, FRAME).is_empty());
+        assert_eq!(
+            seg.push(&quiet, timestamp + FRAME, FRAME),
+            vec![Utterance { audio, start }]
+        );
+
+        let (audio, start) = speech(500);
+        assert!(seg.push(&audio, start, FRAME).is_empty());
+        assert_eq!(seg.flush(), vec![Utterance { audio, start }]);
+        assert!(seg.flush().is_empty());
     }
 
     #[test]

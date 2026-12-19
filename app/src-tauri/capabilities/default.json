@@ -5,6 +5,9 @@
   "windows": ["main"],
   "permissions": [
     "core:default",
+    "core:webview:allow-create-webview-window",
+    "core:window:allow-close",
+    "core:window:allow-set-ignore-cursor-events",
     "opener:default",
     {
       "identifier": "opener:allow-open-path",

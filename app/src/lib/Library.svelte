@@ -4,8 +4,16 @@
   // substring fallback). List ⇄ detail in one view; deletes go through a confirm modal.
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
+  import { openPath } from "@tauri-apps/plugin-opener";
   import { i18n } from "$lib/i18n.svelte";
   import Modal from "$lib/Modal.svelte";
+  import SpeakerNames from "$lib/SpeakerNames.svelte";
+  import { editableSpeaker, speakerName, type SpeakerAliases } from "$lib/speakers";
+
+  let { onaliases, ondelete }: {
+    onaliases?: (id: string, updated: SpeakerAliases) => void;
+    ondelete?: (id: string) => void;
+  } = $props();
 
   type NoteSummary = {
     id: string;
@@ -47,6 +55,12 @@
   let query = $state("");
   let hits = $state<SearchHit[] | null>(null); // null = not searching; [] = searched with no results
   let detail = $state<Detail | null>(null);
+  let aliases = $state<SpeakerAliases>({});
+  let aliasError = $state("");
+  let markdown = $state<string | null>(null);
+  let markdownError = $state("");
+  let speakerEditor = $state<SpeakerNames>();
+  let noteRequest = 0;
   let error = $state("");
   let pendingDelete = $state<string | null>(null);
   let confirmOpen = $state(false);
@@ -90,11 +104,51 @@
   }
 
   async function openNote(id: string) {
+    const request = ++noteRequest;
     try {
-      detail = await invoke<Detail | null>("get_library_note", { id });
+      const note = await invoke<Detail | null>("get_library_note", { id });
+      if (!note || request !== noteRequest) return;
+      // A missing sidecar is normal for an old note. On a read error still show the
+      // transcript, but don't let a blank editor overwrite an unreadable name map.
+      let names: SpeakerAliases = {};
+      let warning = "";
+      if (note.segments.some(editableSpeaker)) {
+        try {
+          names = await invoke<SpeakerAliases>("get_speaker_aliases", { meetingId: id });
+        } catch (e) {
+          warning = String(e);
+        }
+      }
+      if (request !== noteRequest) return;
+      detail = note;
+      aliases = names;
+      aliasError = warning;
       error = "";
+      markdown = null;
+      void refreshMarkdown(id);
     } catch (e) {
-      error = String(e);
+      if (request === noteRequest) error = String(e);
+    }
+  }
+
+  async function refreshMarkdown(meetingId: string) {
+    markdownError = "";
+    try {
+      const path = await invoke<string | null>("meeting_markdown", { meetingId });
+      if (detail?.meeting.id === meetingId) markdown = path;
+    } catch (e) {
+      if (detail?.meeting.id === meetingId) markdownError = String(e);
+    }
+  }
+
+  async function openMarkdown() {
+    if (!markdown) return;
+    const path = markdown;
+    markdownError = "";
+    try {
+      await openPath(path);
+    } catch (e) {
+      if (markdown === path) markdownError = String(e);
     }
   }
 
@@ -109,7 +163,8 @@
     pendingDelete = null;
     if (!id) return;
     try {
-      await invoke<boolean>("delete_library_note", { id });
+      const deleted = await invoke<boolean>("delete_library_note", { id });
+      if (deleted) ondelete?.(id);
       if (detail?.meeting.id === id) detail = null;
       await loadList();
       if (query.trim()) onSearchInput();
@@ -150,12 +205,6 @@
     return i18n.t.settings.modeFulltext;
   }
 
-  function speakerLabel(source: string): string {
-    if (source === "mic") return i18n.t.library.you;
-    if (source === "system") return i18n.t.library.them;
-    return "";
-  }
-
   // The FTS snippet wraps matches in «…»; escape the (user-content) text, then render those as <mark>.
   function renderSnippet(s: string): string {
     const escaped = s
@@ -171,6 +220,22 @@
     <header class="detail-head">
       <div class="detail-bar">
         <button class="back" onclick={() => (detail = null)}>← {i18n.t.library.back}</button>
+        {#if !aliasError}
+          <SpeakerNames
+            bind:this={speakerEditor}
+            meetingId={detail.meeting.id}
+            segments={detail.segments}
+            bind:aliases
+            onaliases={(id, names) => {
+              onaliases?.(id, names);
+              // Naming speakers can also generate the first Markdown file for a legacy note.
+              void refreshMarkdown(id);
+            }}
+          />
+        {/if}
+        {#if markdown}
+          <button class="open-md" onclick={openMarkdown} title={markdown}>{i18n.t.library.openMarkdown}</button>
+        {/if}
         <button class="del-btn" onclick={() => askDelete(detail!.meeting.id)}>
           {i18n.t.library.delete}
         </button>
@@ -186,18 +251,29 @@
       </div>
     </header>
 
+    {#if error}<div class="err" role="alert">{error}</div>{/if}
+    {#if aliasError}<div class="err" role="alert">{aliasError}</div>{/if}
+    {#if markdownError}<div class="err" role="alert">{markdownError}</div>{/if}
     {#if detail.meeting.summary}
       <div class="summary">{detail.meeting.summary}</div>
     {/if}
 
     <div class="transcript">
       {#each detail.segments as seg (seg.idx)}
+        {@const name = speakerName(seg, aliases, i18n.t.library.you, i18n.t.library.them)}
         <p class="seg">
           <span class="ts" title={fmtClock(detail!.meeting.started_at_ms + seg.start_ms)}>{fmtDuration(seg.start_ms)}</span>
           <span class="seg-body">
-            {#if speakerLabel(seg.source)}<span class="spk" class:them={seg.source === "system"}
-                >{speakerLabel(seg.source)}</span
-              >{/if}<span class="txt">{seg.text}</span>
+            {#if !aliasError && editableSpeaker(seg)}
+              <button
+                class="spk them"
+                aria-haspopup="dialog"
+                title={i18n.t.library.speakerNames}
+                onclick={() => speakerEditor?.edit(seg.speaker ?? undefined)}
+              >{name}</button>
+            {:else if name}
+              <span class="spk" class:them={seg.source !== "mic"}>{name}</span>
+            {/if}<span class="txt">{seg.text}</span>
           </span>
         </p>
       {/each}
@@ -484,8 +560,7 @@
     color: var(--stop);
   }
 
-  /* Detail header stacks: a top action bar (back ↔ delete), then the title block full-width below,
-     so a long title is never squeezed between the two buttons. */
+  /* Keep a long title on its own row below the actions. */
   .detail-head {
     display: flex;
     flex-direction: column;
@@ -495,10 +570,13 @@
   .detail-bar {
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    flex-wrap: wrap;
     gap: 12px;
   }
   .back {
+    margin-right: auto;
+  }
+  .back, .open-md {
     flex: none;
     padding: 7px 11px;
     font: inherit;
@@ -509,7 +587,7 @@
     border-radius: 9px;
     cursor: pointer;
   }
-  .back:hover {
+  .back:hover, .open-md:hover {
     color: var(--text);
     border-color: var(--border-strong);
   }
@@ -576,6 +654,8 @@
   }
   .spk {
     display: inline-block;
+    overflow-wrap: anywhere;
+    max-width: 100%;
     margin-right: 8px;
     font-size: 11px;
     font-weight: 600;
@@ -583,6 +663,16 @@
   }
   .spk.them {
     color: var(--accent);
+  }
+  button.spk {
+    border: 0;
+    background: transparent;
+    padding: 0;
+    font-family: inherit;
+    cursor: pointer;
+  }
+  button.spk:hover {
+    text-decoration: underline;
   }
 
   .confirm-text {

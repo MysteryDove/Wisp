@@ -7,6 +7,8 @@
   import {
     cloudState,
     addCloudEndpoint,
+    addCloudCustomModel,
+    removeCloudCustomModel,
     updateCloudEndpoint,
     removeCloudEndpoint,
     setCloudKey,
@@ -19,7 +21,30 @@
   const builtins = $derived(cloudState.providers.filter((p) => !p.custom));
   const customs = $derived(cloudState.providers.filter((p) => p.custom));
 
-  // ── Built-in provider: inline key editing (the only thing you configure on a fixed provider) ──
+  // OpenRouter model IDs share the built-in credentials and STT adapter.
+  let routerModel = $state("");
+  let routerError = $state("");
+  const validRouterModel = $derived(/^[a-z0-9._-]+\/[a-z0-9._:-]+$/i.test(routerModel.trim()));
+
+  async function updateRouterModel(removeId?: string) {
+    if (busy || (!removeId && !validRouterModel)) return;
+    busy = true;
+    routerError = "";
+    try {
+      if (removeId) {
+        await removeCloudCustomModel("openrouter", removeId);
+      } else {
+        await addCloudCustomModel("openrouter", routerModel, "");
+        routerModel = "";
+      }
+    } catch (e) {
+      routerError = String(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  // ── Built-in provider: inline key editing ──
   let keyEditId = $state<string | null>(null);
   let keyDraft = $state("");
   let reveal = $state(false);
@@ -242,7 +267,7 @@
       <span class="ep-head">{i18n.t.endpoints.builtin}</span>
       <ul class="ep-list">
         {#each builtins as p (p.id)}
-          <li class="ep-row">
+          <li class="ep-row" class:router={p.id === "openrouter"}>
             <div class="ep-info">
               <span class="ep-name">{p.name}</span>
               {#if keyEditId !== p.id}
@@ -288,6 +313,29 @@
                   <button class="ep-mini" onclick={() => getKey(p.keysUrl)}>{i18n.t.endpoints.getKey}</button>
                   <button class="ep-mini accent" onclick={() => startKey(p.id)}>{i18n.t.endpoints.addKey}</button>
                 {/if}
+              </div>
+            {/if}
+            {#if p.id === "openrouter"}
+              <div class="ep-router-note">
+                {i18n.t.library.routerSession}
+                <details>
+                  <summary class="ep-adv-sum">{i18n.t.picker.addCustom}</summary>
+                  {#each p.models.filter((m) => m.custom) as m (m.id)}
+                    <div class="ep-keyedit">
+                      <span class="ep-meta">{m.id}</span>
+                      <button class="ep-mini danger" disabled={busy} aria-label={i18n.t.picker.removeModel(m.name)}
+                        onclick={() => updateRouterModel(m.id)}>{i18n.t.common.remove}</button>
+                    </div>
+                  {/each}
+                  <div class="ep-keyedit">
+                    <input class="ep-in" aria-label="OpenRouter STT model ID" autocomplete="off" spellcheck="false"
+                      placeholder="openai/whisper-1" bind:value={routerModel}
+                      onkeydown={(e) => e.key === "Enter" && updateRouterModel()} />
+                    <button class="ep-mini accent" disabled={busy || !validRouterModel}
+                      onclick={() => updateRouterModel()}>{i18n.t.common.add}</button>
+                  </div>
+                  {#if routerError}<div class="ep-error">{routerError}</div>{/if}
+                </details>
               </div>
             {/if}
           </li>
@@ -371,7 +419,7 @@
     content: "▸ ";
   }
 
-  .ep-adv[open] .ep-adv-sum::before {
+  details[open] > .ep-adv-sum::before {
     content: "▾ ";
   }
 
@@ -560,6 +608,23 @@
     font-size: 13.5px;
     font-weight: 600;
     color: var(--text);
+  }
+
+  .ep-row.router {
+    flex-wrap: wrap;
+  }
+
+  .ep-router-note .ep-keyedit {
+    margin-top: 6px;
+    justify-content: space-between;
+  }
+
+  .ep-router-note {
+    flex-basis: 100%;
+    min-width: 0;
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--muted);
   }
 
   .ep-meta {

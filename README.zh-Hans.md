@@ -20,6 +20,8 @@
 
 [English](README.md) · **简体中文**
 
+[本分支会议字幕与恢复指南](docs/meetings.md) · [Windows NVIDIA 后端选型](docs/windows-nvidia.md)
+
 <br>
 
 [![下载 macOS 版](https://img.shields.io/badge/下载-macOS%20·%20Apple%20Silicon-1a1915?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/ppXD/Wisp/releases)
